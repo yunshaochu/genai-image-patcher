@@ -16,7 +16,7 @@ const SESSION_PERSISTENCE_OPTIN_KEY = 'genai_patcher_session_persistence_optin_v
  * 选区提示词（见 DEFAULT_TRANSLATE_REGION_PROMPT / DEFAULT_ERASE_REGION_PROMPT），
  * 否则切到「擦除」tab 时，全局里那句「替换为中文」会和擦除意图打架。
  */
-export const DEFAULT_PROMPT = `1. 严格维持我发给你的图片大小和比例，包括高斯模糊的分界线也不能变。这种严格的比例控制对我的项目来说是必要的。
+export const DEFAULT_PROMPT = `1. 严格维持我发给你的图片比例，包括高斯模糊的分界线也不能变。这种严格的比例控制对我的项目来说是必要的。 但是，为了避免图片变糊，你需要增加锐度
 2. 强调：不是让你续写、续画，而是严格按我的指令修改这张图的指定内容。
 3. 只改我指定要改的地方，其余部分保持原样。`;
 
@@ -45,10 +45,11 @@ export const defaultRegionPrompt = (intent: RedrawIntent): string =>
     : intent === 'erase' ? DEFAULT_ERASE_REGION_PROMPT
       : '';
 
-export const TRANSLATION_MODE_IMAGE_PROMPT = `1. 请用中文翻译替换掉图片里的日文。如果原图是艺术字，那么要和原图一样，用富有艺术性的字体来画出中文，不能用打印体，要富有艺术性。
-2. 生成一张只有中文的图
-3. 强调：不是让你续写、续画，而是对这张图的文字进行更换，换为中文
-4. 图片大小和比例不许变，必须严格维持我发给你的比例，包括高斯模糊的地方的分界线也不能变。这种严格的比例控制对我的项目来说是必要的。`;
+/**
+ * 打开漫画模块时写入的全局提示词。翻译相关指令已下沉到「翻译」选区提示词，
+ * 全局只保留共用不变量，因此直接复用 DEFAULT_PROMPT。
+ */
+export const TRANSLATION_MODE_IMAGE_PROMPT = DEFAULT_PROMPT;
 
 export const DEFAULT_TRANSLATION_PROMPT = `> **角色设定**：
 > 你是专业的漫画汉化组成员，负责提取文本、定位和翻译。
@@ -530,7 +531,8 @@ export function useConfig() {
    * 默认、导入配置…）都自动带上这条规则，且只在漫画模块**真的变化**时才动手，
    * 不会在每次无关写入时乱改值。
    *
-   * 顺带保留旧版独立开关的副作用：打开翻译时把全局提示词切成「翻译模式」那一版。
+   * 顺带保留旧版独立开关的副作用：打开翻译时把全局提示词切成共用不变量版
+   *（翻译指令在「翻译」选区提示词里，不再写进全局）。
    */
   const setConfig = useCallback<Dispatch<SetStateAction<AppConfig>>>((action) => {
     setConfigState(prev => {
@@ -539,7 +541,7 @@ export function useConfig() {
         : action;
       if (next === prev) return prev;
       // 漫画模块这一格变了 = 翻译总开关跟着翻；顺带沿用旧版独立开关的副作用
-      //（打开时把全局提示词切成「翻译模式」版）。
+      //（打开时把全局提示词切成共用不变量版）。
       const mangaChanged = next.enableMangaMode !== prev.enableMangaMode;
       // 值本身不一致（例如导入了一份老配置）也要修正 —— 这条不变量对任何写入路径
       // 都成立，不只是开关被点的瞬间。
