@@ -31,7 +31,9 @@ const LEGACY_DEFAULT_PROMPT = `1. 请用中文翻译替换掉图片里的日文�
 4. 图片大小和比例不许变，必须严格维持我发给你的比例，包括高斯模糊的地方的分界线也不能变。这种严格的比例控制对我的项目来说是必要的。`;
 
 /** 「翻译」tab 的选区默认提示词（物化进 customPrompt）。 */
-export const DEFAULT_TRANSLATE_REGION_PROMPT = `请用中文翻译替换掉图里的日文。如果原图是艺术字，那么要和原图一样，用富有艺术性的字体来画出中文，不能用打印体，要富有艺术性。`;
+export const DEFAULT_TRANSLATE_REGION_PROMPT = `请用中文翻译替换掉图里的文字。
+如果原图是艺术字，那么要和原图一样，用和原图相同风格的富有艺术性的字体来画出中文，不能用打印体，要富有艺术性。
+如果是日文竖排文字，注意阅读顺序一般是从右往左`;
 
 /** 「擦除」tab 的选区默认提示词（物化进 customPromptErase）。 */
 export const DEFAULT_ERASE_REGION_PROMPT = `把图中文字完整擦除，不要添加任何新文字（尤其不要写中文）。
