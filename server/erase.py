@@ -661,18 +661,22 @@ def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None
 def detect_text_mask(bgr_roi, kind='bubble', text_mask=None):
     """只取「这一格哪些像素是文字」的掩码，不擦除、不 inpaint。
 
-    给外部擦除引擎（FLUX，见 flux_client.py）用：它需要一张掩码，但对画面本身
-    一无所知。走的是与本地擦除**同一套**底色泛洪 + 洞检测，所以两者圈定的是
-    同一批像素 —— 换引擎不会换掉「要擦哪儿」的定义。
+    给外部擦除引擎（FLUX，见 flux_erase.py）用：它需要一张掩码，但对画面本身
+    一无所知。走的是与本地擦除**同一套**底色泛洪 + 洞检测（dry_run），所以
+    两者圈定的是同一批像素 —— 换引擎不会换掉「要擦哪儿」的定义。
 
-    有 CTD 模型掩码（text_mask）时直接用它：模型逐像素指认的比启发式准，
-    尤其彩色字 / 极性难例。返回 bool 掩码，形状与 bgr_roi 一致。
+    有 CTD 模型掩码（text_mask）时也照样走这条路径：掩码传进去与洞检测取并集
+    （见 _inpaint_holes），而不是直接拿它当结果。早期这里直接返回 text_mask，
+    结果开了「文字掩码精准擦除」之后 FLUX 的擦除范围比本地还窄 —— CTD 常漏的
+    省略号下半截、小号注音，本地靠掩码 31px 邻域内的洞检测兜住了，FLUX 却兜不住。
+
+    返回 bool 掩码，形状与 bgr_roi 一致。
     """
-    if text_mask is not None and bool(np.asarray(text_mask).any()):
-        return np.asarray(text_mask).astype(bool)
     out = {}
     if kind == 'free':
-        erase_free_roi_floodfill(bgr_roi, dry_run=True, mask_out=out)
+        erase_free_roi_floodfill(bgr_roi, text_mask=text_mask,
+                                 dry_run=True, mask_out=out)
     else:
-        erase_bubble_roi(bgr_roi, dry_run=True, mask_out=out)
+        erase_bubble_roi(bgr_roi, text_mask=text_mask,
+                         dry_run=True, mask_out=out)
     return out.get('text', np.zeros(bgr_roi.shape[:2], bool))
