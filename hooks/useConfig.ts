@@ -160,6 +160,8 @@ const DEFAULT_CONFIG: AppConfig = {
   freezeErasedBoxes: false,
   // 擦除引擎默认走本地（5–30ms）；FLUX 只在用户显式选择时才用（5.5s/框）。
   eraseEngine: 'local',
+  // 无 CUDA 时默认让后端直接拒绝 FLUX（CPU 实测 236s/框），头铁用户自己勾开。
+  fluxAllowCpu: false,
   
   // New Logic Toggle
   useFullImageMasking: false,
@@ -326,6 +328,11 @@ export function useConfig() {
         // 擦除引擎：存量配置一律回落本地（FLUX 要用户显式选，且后端未必就位）
         if (migratedConfig.eraseEngine !== 'flux') {
             migratedConfig.eraseEngine = 'local';
+        }
+
+        // 无 CUDA 时是否仍用 CPU 跑 FLUX：存量配置一律关闭（默认让后端快速拒绝）
+        if (typeof migratedConfig.fluxAllowCpu !== 'boolean') {
+            migratedConfig.fluxAllowCpu = false;
         }
 
         // Ensure translation prompt cache slots exist

@@ -414,7 +414,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         onStage,
         buildErasePersist(imageId, !!img.appliedAsOriginal),
         !!configRef.current.detectionTextMask,
-        configRef.current.eraseEngine
+        configRef.current.eraseEngine,
+        configRef.current.fluxAllowCpu
       );
       const url = result?.url ?? null;
       // 自动取色量到的墨色写回区域：本版贴图已经用它画过了（合成器先擦除再
@@ -1056,6 +1057,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             pythonBackendUrl: configRef.current.pythonBackendUrl,
             useTextMask: !!configRef.current.detectionTextMask,
             engine: configRef.current.eraseEngine,
+            allowCpu: configRef.current.fluxAllowCpu,
             signal,
           });
         } catch (e) {
@@ -1967,7 +1969,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       undefined,
       buildErasePersist(imageId, !!img.appliedAsOriginal),
       !!configRef.current.detectionTextMask,
-      configRef.current.eraseEngine
+      configRef.current.eraseEngine,
+      configRef.current.fluxAllowCpu
     );
     return result?.url ?? null;
   }, [getImage, buildErasePersist]);

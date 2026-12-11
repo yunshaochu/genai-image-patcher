@@ -78,6 +78,11 @@ interface EraseOptions {
    * 见 docs/擦除模型选型调查.md。
    */
   engine?: 'local' | 'flux';
+  /**
+   * 无 CUDA 时仍用 CPU 跑 FLUX（见 AppConfig.fluxAllowCpu）。默认 false = 后端
+   * 直接 503；带上后超时从 180s 放宽到 10 分钟（CPU 实测 236s/框）。
+   */
+  allowCpu?: boolean;
 }
 
 const DEFAULT_TOLERANCE = 40;
@@ -142,6 +147,8 @@ export const eraseTextInCanvasViaBackend = async (
   }
   if (options.wantInk) form.append('want_ink', '1');
   if (options.engine === 'flux') form.append('engine', 'flux');
+  // 头铁开关：没它时后端在没有 CUDA 的机器上直接 503（见 server/app.py）。
+  if (options.engine === 'flux' && options.allowCpu) form.append('allow_cpu', '1');
   // 显式「只为取色」：只有这种请求允许后端在没有掩码时自己跑 CTD（2.4s/次）。
   // 普通擦除请求即便带 want_ink 也不会触发，否则每次擦除凭空多两秒多。
   if (options.measureOnly) form.append('measure_only', '1');
@@ -263,9 +270,12 @@ export const eraseTextInCanvasAuto = async (
 ): Promise<EraseOutcome> => {
   if (backendBaseUrl) {
     // FLUX 慢得多（5.5s/框 + 首次加载 3–9s），默认 20s 超时不够。
+    // 勾了「无 CUDA 时仍用 CPU 跑」再放到 10 分钟：CPU 实测 236s/框，180s 必超时。
     const res = await eraseTextInCanvasViaBackend(
       canvas, backendBaseUrl, kind, options,
-      options.engine === 'flux' ? 180000 : 20000
+      options.engine === 'flux'
+        ? (options.allowCpu ? 600000 : 180000)
+        : 20000
     );
     if (res.ok) return res;
     // 显式选了 FLUX 就不悄悄回落到本地算法：用户点这个选项就是为了看 FLUX 的

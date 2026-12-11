@@ -265,6 +265,18 @@ bananaChange/
   - 作者与同源项目：[ogkalu2/comic-translate](https://github.com/ogkalu2/comic-translate)
   - 模型权重与版权归原作者所有，使用 / 再分发请遵循模型主页标注的许可条款。**没有这个模型，本项目的自动气泡检测能力无从谈起 —— 在此向作者致以诚挚感谢。**
 
+### 擦除模型（FLUX 擦除引擎的思路来源）
+
+- **[hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui)** — 本项目「擦除引擎 → FLUX」这条路的**思路与管线代码都来自该项目**。
+  - **思路**：把通用画图模型 **FLUX.2 klein 4B**（4 步蒸馏、Apache 2.0）改造成「只做修复」的擦除专用模型 —— 推理时不加载 Qwen3 文本编码器（8B），改用一份**预先算好的 prompt embedding**（`flux2_inpaint_prompt.safetensors`，仅 15 MB）驱动 inpaint。于是整个文本编码器被省掉，运行时只剩 transformer（GGUF `Q4_K_M` 量化，2.48 GB）+ VAE（160 MB）。
+  - **代码**：`server/flux_inpaint_pipeline.py` 移植自该项目的 `manga_translator/inpainting/flux_inpaint_pipeline.py`（文件头标注 Apache 2.0，源自 Black Forest Labs / HuggingFace diffusers）。本项目只做了一处改动：文本编码器相关 import 改为 `TYPE_CHECKING`（本项目只走预计算 embedding 这条路，用不到 Qwen3）。
+  - **权重来源**沿用该项目 `inpainting_flux.py` 给出的下载地址，放在 `server/model/flux2-klein/`：
+    - transformer：`unsloth/FLUX.2-klein-4B-GGUF` 的 `flux-2-klein-4b-Q4_K_M.gguf`
+    - VAE / scheduler / config：`black-forest-labs/FLUX.2-klein-4B`
+    - prompt embedding：`dreMaz/flux2-klein-inpaint` 的 `flux2_inpaint_prompt.safetensors`
+  - **本项目相对上游的改动**：推理步数 20 → 4（蒸馏版 4 步足够）；掩码先膨胀 17px 再进 latent（否则细笔画在 latent 空间被稀释、擦不净）；固定 512 画布 + 固定随机种子（避免动态 shape 重建 CUDA plan、结果不可复现）。
+  - 模型权重与版权归原作者所有，使用 / 再分发请遵循各模型主页与上游仓库标注的许可条款。**「用预计算 embedding 把通用画图模型改造成擦除专用模型」这个 idea 出自该项目，没有它就没有本项目的 FLUX 擦除引擎 —— 在此向作者致以诚挚感谢。**
+
 ### 其他开源项目
 
 - 后端：**PyTorch**、**Hugging Face Transformers**、**OpenCV**、**NumPy**、**Pillow**、**Flask** + **Flask-CORS**

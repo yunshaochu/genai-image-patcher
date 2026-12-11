@@ -260,7 +260,19 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                         </select>
                     </div>
                     {config.eraseEngine === 'flux' && (
-                        <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
+                        <>
+                            <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
+                            {/* 头铁开关：默认关着时，没有 CUDA 的机器上后端直接 503 */}
+                            <label className="flex items-start gap-1.5 mt-1.5 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    className="mt-0.5 shrink-0 cursor-pointer"
+                                    checked={!!config.fluxAllowCpu}
+                                    onChange={(e) => onChange('fluxAllowCpu', e.target.checked)}
+                                />
+                                <span className="text-[9px] text-skin-muted leading-tight">{t(lang, 'eraseEngineFluxAllowCpu')}</span>
+                            </label>
+                        </>
                     )}
                 </div>
             )}

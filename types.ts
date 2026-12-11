@@ -726,6 +726,16 @@ export interface AppConfig {
    *  需放在 server/model/flux2-klein/，缺失时 /health 的 flux.available 为 false。 */
   eraseEngine: 'local' | 'flux';
 
+  /** 没有 CUDA 时是否仍用 CPU 跑 FLUX（默认 false = 后端直接 503）。
+   *
+   *  FLUX 依赖 NVIDIA CUDA 独显。没有 CUDA 时后端默认立刻拒绝：CPU 上实测
+   *  236s/框（4 步 × 56.6s/步），远超默认 180s 超时，闷头算完用户只会看到
+   *  「这一格没擦」。
+   *
+   *  勾上后请求带 allow_cpu=1，前端把这一路的超时放宽到 10 分钟。代价：
+   *  一页 10 框约 40 分钟，峰值约 4.3GB 系统内存（8GB 内存的机器可能换页）。 */
+  fluxAllowCpu: boolean;
+
   // Logic Switch
   useFullImageMasking: boolean; // Send full image with non-selected areas masked white
   useInvertedMasking: boolean; // New: Selected areas are masked white (AI generates BG), Orginal regions kept.

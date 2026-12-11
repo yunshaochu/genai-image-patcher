@@ -43,6 +43,16 @@ def model_files_present():
     return (not missing), missing
 
 
+def cuda_available():
+    """有没有可用的 CUDA 设备。
+
+    FLUX 只在 CUDA 上跑得动：CPU 实测 236s/框（4 步 × 56.6s/步），远超前端
+    180s 超时。调用方据此提前拒绝，而不是让它闷头算到超时。
+    """
+    import torch
+    return torch.cuda.is_available()
+
+
 def status():
     ok, missing = model_files_present()
     return {

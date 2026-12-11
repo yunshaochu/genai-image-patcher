@@ -21,6 +21,7 @@ import base64
 import io
 import json
 import os
+import sys
 import threading
 import time
 import urllib.request
@@ -523,8 +524,9 @@ def erase():
       - dry_run: 可选，只要判据不要画面。返回 JSON（verdict / reasons / 原始度量）
         而不是 PNG —— 前端用它决定这一格擦除嵌字还是冻结，见 erase.py
       - engine: local(默认，本地 flood fill + inpaint) | flux(FLUX.2 klein 4B，
-        见 docs/擦除模型选型调查.md）。flux 走子进程，掩码仍由本地那套给出；
-        不返回取色响应头（前端回落原字色）
+        见 docs/擦除模型选型调查.md）。flux 在本进程内跑，掩码仍由本地那套给出
+      - allow_cpu: 仅 engine=flux 时生效。没有 CUDA 时后端默认直接 503；带上它
+        才允许落到 CPU（实测 236s/框），前端同时会把这一路的超时放到 10 分钟
       - flux_steps / flux_dilate: 仅 engine=flux 时生效，默认 4 / 17
 
     返回：image/png 二进制（与原图同尺寸）；失败返回 JSON {success:false,error}
@@ -608,6 +610,19 @@ def erase():
 
         engine = request.form.get('engine', 'local')
         if engine == 'flux':
+            # 没有 CUDA 默认直接拒绝：CPU 上实测 236s/框（4 步 × 56.6s/步），远超
+            # 前端默认的 180s 超时 —— 闷头算完用户只会看到"这一格没擦"，看不出原因。
+            # 愿意等的人显式带 allow_cpu=1（前端「无 CUDA 时仍用 CPU 跑」开关，
+            # 同时把这一路的超时放到 10 分钟）。
+            if not flux_erase.cuda_available():
+                if request.form.get('allow_cpu') not in ('1', 'true', 'yes'):
+                    return json_error(
+                        'FLUX 擦除需要 NVIDIA CUDA 显卡：当前后端没有可用的 CUDA 设备，'
+                        'FLUX 只能跑在 CPU 上（实测约 4 分钟/框）。请改用「本地」擦除引擎，'
+                        '或勾选「无 CUDA 时仍用 CPU 跑」后重试。',
+                        503)
+                print('[flux] 无 CUDA：按 allow_cpu=1 落到 CPU（约 4 分钟/框，'
+                      '峰值约 4.3GB 内存）')
             # FLUX.2 klein 4B（见 docs/擦除模型选型调查.md）：网点泡底 / 低对比
             # 文字 / 渐变背景这三类本地擦除擦不干净的框交给它。掩码仍由本地那套
             # 泛洪 + 洞检测给出（或直接用 CTD 模型掩码），FLUX 只负责"把掩码里
@@ -671,6 +686,9 @@ if __name__ == '__main__':
     print("=" * 60)
     print("BananaChange 统一后端服务")
     print("=" * 60)
+    # 解释器路径要打出来：FLUX 依赖装在 server\.venv 里，用别的解释器启动
+    # （比如 IDE 的运行配置指向 anaconda）会在第一次擦除时才报 ModuleNotFoundError。
+    print(f"Interpreter:     {sys.executable}")
     print(f"Detection Model: {model_config['model_name']}")
     print(f"Text Seg Model:  comic-text-detector (ONNX, cv2.dnn)")
     print(f"Device: {model_config['device']}")

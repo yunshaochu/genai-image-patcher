@@ -418,11 +418,13 @@ export const eraseRegionRoi = async (
     measureOnly?: boolean;
     /** 擦除引擎：'local'（默认）| 'flux'。见 AppConfig.eraseEngine。 */
     engine?: 'local' | 'flux';
+    /** 无 CUDA 时仍用 CPU 跑 FLUX。见 AppConfig.fluxAllowCpu。 */
+    allowCpu?: boolean;
   }
 ): Promise<ErasedRoi> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
     useTextMask = false, wantInk = false, measureOnly = false,
-    engine = 'local' } = options;
+    engine = 'local', allowCpu = false } = options;
   // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
   // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
   // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
@@ -440,6 +442,7 @@ export const eraseRegionRoi = async (
     wantInk,
     measureOnly,
     engine,
+    allowCpu,
   });
   return { canvas, roi, stats: outcome.stats };
 };
@@ -530,10 +533,12 @@ export const buildErasedPageCanvas = async (
     useTextMask?: boolean;
     /** 擦除引擎，透传给 eraseRegionRoi。 */
     engine?: 'local' | 'flux';
+    /** 无 CUDA 时仍用 CPU 跑 FLUX，透传给 eraseRegionRoi。 */
+    allowCpu?: boolean;
   }
 ): Promise<HTMLCanvasElement> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false,
-    concurrency = 4, signal, engine = 'local' } = options;
+    concurrency = 4, signal, engine = 'local', allowCpu = false } = options;
   const canvas = document.createElement('canvas');
   canvas.width = imgW;
   canvas.height = imgH;
@@ -543,7 +548,7 @@ export const buildErasedPageCanvas = async (
 
   const eraseOne = async (region: Region): Promise<void> => {
     try {
-      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, engine });
+      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, engine, allowCpu });
       const cropX = (region.x / 100) * imgW;
       const cropY = (region.y / 100) * imgH;
       const patch = erasedPatchRect(erased.roi, {
@@ -885,7 +890,10 @@ export const compositeRegionPatch = async (
   useTextMask = false,
   /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux'。同样**照进擦除缓存键** ——
    *  切引擎必须重新擦一遍，否则会拿本地擦除的旧结果冒充 FLUX 的。 */
-  eraseEngine: 'local' | 'flux' = 'local'
+  eraseEngine: 'local' | 'flux' = 'local',
+  /** 无 CUDA 时仍用 CPU 跑 FLUX（AppConfig.fluxAllowCpu）。**不进缓存键** ——
+   *  它只决定「没有 CUDA 的机器上放不放行」，同一台机器上设备不会因此改变。 */
+  fluxAllowCpu = false
 ): Promise<CompositeResult | null> => {
   // AI「擦除」产物本身就是这一格的画面：即使这一格现在没有字、没有擦除、没有
   // 画笔（例如刚点了「冻结翻译」把译文撤出来），也必须继续出图 —— 否则贴图会被
@@ -947,6 +955,7 @@ export const compositeRegionPatch = async (
           // 的框（手画 / 旧会话）不在这里补推理，交给首帧之后的后台补色。
           wantInk: !!autoTextColor,
           engine: eraseEngine,
+          allowCpu: fluxAllowCpu,
         });
         // 编码成 WebP（见 ERASE_IMAGE_TYPE）：这份 ROI 只算一次、之后被反复重画，
         // 但只会被编码这一次，所以有损编码不会累积；PNG 的编码耗时和落盘体积都不划算。
