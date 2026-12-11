@@ -517,6 +517,9 @@ def erase():
         裁剪图一致（前端用同一坐标裁图和掩码）。后端把它与洞检测结果取并集：
         洞检测保细微处（省略号、小注音），掩码保彩色字/极性难例
       - ink_mask: 可选，**只用于取色**的同一份掩码（形状同上），绝不参与擦除
+      - full_box: 可选，声明 mask 是「整块擦除」用的整格掩码（前端把框 bbox 整块
+        涂白）。它只圈「擦哪儿」，不当取色域 —— 整格里大半是底色，量出来的墨色
+        就是底色。取色只认 ink_mask；没带就量不到墨色
       - want_ink: 可选，希望顺带返回实测墨色（有掩码时才有得量）
       - measure_only: 可选，显式声明「这次只为取色」。**只有带它时**后端才会在
         没有掩码的情况下自己跑 comic-text-detector（2.4s/次），普通擦除请求永远
@@ -609,6 +612,15 @@ def erase():
                 ink_mask = None
 
         engine = request.form.get('engine', 'local')
+
+        # 「整块擦除」（见 AppConfig.eraseWholeBox）：前端发来的 mask 是整格白，
+        # 只能圈「擦哪儿」，绝不能当取色域 —— 整格里大半是底色，量出来的「墨色」
+        # 就是底色（白底黑字会量出白字，嵌上去直接看不见）。取色只认 ink_mask
+        # （CTD 模型掩码）；没带就塞一张全零掩码，让本地 / FLUX 两处取色逻辑都
+        # 量不到东西（measure_ink_color 遇空掩码返回 None）。
+        if request.form.get('full_box') in ('1', 'true', 'yes') and ink_mask is None:
+            ink_mask = np.zeros(img.shape[:2], bool)
+
         if engine == 'flux':
             # 没有 CUDA 默认直接拒绝：CPU 上实测 236s/框（4 步 × 56.6s/步），远超
             # 前端默认的 180s 超时 —— 闷头算完用户只会看到"这一格没擦"，看不出原因。

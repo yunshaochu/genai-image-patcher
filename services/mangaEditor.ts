@@ -283,6 +283,9 @@ export interface ErasedRoi {
   roi: PxRect;
   /** 取色统计；擦除算法本身没找到文字、或后端没回带头时为 undefined。 */
   stats?: EraseStats;
+  /** 这一趟真的擦成了吗。false = 请求失败 / 超时 / 被「中断擦除」闸门拦下 ——
+   *  canvas 里还是原文像素，调用方绝不能把它当擦除底图缓存下来。 */
+  ok: boolean;
 }
 
 /** base64 PNG → ImageBitmap（文字掩码解码）。失败返回 null，调用方走无掩码路径。 */
@@ -332,10 +335,12 @@ const prepareEraseRoi = async (
     pythonBackendUrl?: string;
     useTextMask?: boolean;
     wantInk?: boolean;
+    /** 「整块擦除」（AppConfig.eraseWholeBox）：掩码 = 框 bbox 整格。 */
+    wholeBox?: boolean;
   }
 ): Promise<EraseInput> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
-    useTextMask = false, wantInk = false } = options;
+    useTextMask = false, wantInk = false, wholeBox = false } = options;
   // Erase on the enlarged ROI (bubble ∪ text box + margin), not on the bare
   // text box — see resolveEraseRect.
   const roi = resolveEraseRect(region, contextBubbles, imgW, imgH);
@@ -356,7 +361,9 @@ const prepareEraseRoi = async (
   let maskPng: string | undefined;
   let inkMaskPng: string | undefined;
   const eraseMask = useTextMask ? region.textMask : undefined;
-  const inkMask = wantInk && !useTextMask ? region.textMask : undefined;
+  // 整块擦除时取色掩码照发：CTD 圈的是笔画，仍能量准墨色；而擦除掩码是整格，
+  // 绝不能当取色域（整格里大半是底色）—— 后端靠 full_box 标记挡住这一手。
+  const inkMask = wantInk && (wholeBox || !useTextMask) ? region.textMask : undefined;
   const manualMask = region.manualEraseMask;
 
   /** 把若干份页锚定掩码画进同一张 ROI 尺寸画布（白=文字，叠画即并集）。 */
@@ -392,7 +399,34 @@ const prepareEraseRoi = async (
     }
   };
 
-  maskPng = await alignMasks([eraseMask, manualMask].filter((m): m is RegionTextMask => !!m));
+  /**
+   * 「整块擦除」的掩码：框 bbox（= 贴回窗口，见 erasedPatchRect）在 ROI 坐标系里
+   * 的那一整块全白，其余全黑。框内每个像素都算「要擦」，所以掩码漏字这一类问题
+   * 不存在；代价见 AppConfig.eraseWholeBox。
+   */
+  const fullBoxMaskPng = (): string | undefined => {
+    if (!pythonBackendUrl) return undefined;
+    const mcanvas = document.createElement('canvas');
+    mcanvas.width = roi.w;
+    mcanvas.height = roi.h;
+    const mctx = mcanvas.getContext('2d');
+    if (!mctx) return undefined;
+    mctx.fillStyle = '#000';
+    mctx.fillRect(0, 0, roi.w, roi.h);
+    const patch = erasedPatchRect(roi, {
+      x: (region.x / 100) * imgW,
+      y: (region.y / 100) * imgH,
+      w: Math.max(1, Math.round((region.width / 100) * imgW)),
+      h: Math.max(1, Math.round((region.height / 100) * imgH)),
+    });
+    mctx.fillStyle = '#fff';
+    mctx.fillRect(patch.srcX, patch.srcY, patch.srcW, patch.srcH);
+    return mcanvas.toDataURL('image/png').split(',')[1] || undefined;
+  };
+
+  maskPng = wholeBox
+    ? fullBoxMaskPng()
+    : await alignMasks([eraseMask, manualMask].filter((m): m is RegionTextMask => !!m));
   inkMaskPng = inkMask ? await alignMasks([inkMask]) : undefined;
   return { canvas, roi, maskPng, inkMaskPng };
 };
@@ -430,17 +464,23 @@ export const eraseRegionRoi = async (
     engine?: 'local' | 'flux';
     /** 无 CUDA 时仍用 CPU 跑 FLUX。见 AppConfig.fluxAllowCpu。 */
     allowCpu?: boolean;
+    /** 「整块擦除」：掩码 = 框 bbox 整格。见 AppConfig.eraseWholeBox。
+     *  **只对 FLUX 生效** —— 本地引擎在这里一律走掩码。 */
+    wholeBox?: boolean;
   }
 ): Promise<ErasedRoi> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
     useTextMask = false, wantInk = false, measureOnly = false,
     engine = 'local', allowCpu = false } = options;
+  // 整块擦除只给 FLUX：本地引擎整格会糊（TELEA 从框边往里抹），掩码那套在气泡里
+  // 本来就够用。见 AppConfig.eraseWholeBox。
+  const wholeBox = options.wholeBox === true && engine === 'flux';
   // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
   // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
   // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
   const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
   const { canvas, roi, maskPng, inkMaskPng } = await prepareEraseRoi(source, region, {
-    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk,
+    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk, wholeBox,
   });
 
   const outcome = await eraseTextInCanvasAuto(canvas, pythonBackendUrl, kind, {
@@ -453,8 +493,9 @@ export const eraseRegionRoi = async (
     measureOnly,
     engine,
     allowCpu,
+    wholeBox,
   });
-  return { canvas, roi, stats: outcome.stats };
+  return { canvas, roi, stats: outcome.stats, ok: outcome.ok };
 };
 
 /**
@@ -545,10 +586,13 @@ export const buildErasedPageCanvas = async (
     engine?: 'local' | 'flux';
     /** 无 CUDA 时仍用 CPU 跑 FLUX，透传给 eraseRegionRoi。 */
     allowCpu?: boolean;
+    /** 「整块擦除」，透传给 eraseRegionRoi。 */
+    wholeBox?: boolean;
   }
 ): Promise<HTMLCanvasElement> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false,
-    concurrency = 4, signal, engine = 'local', allowCpu = false } = options;
+    concurrency = 4, signal, engine = 'local', allowCpu = false,
+    wholeBox = false } = options;
   const canvas = document.createElement('canvas');
   canvas.width = imgW;
   canvas.height = imgH;
@@ -558,7 +602,9 @@ export const buildErasedPageCanvas = async (
 
   const eraseOne = async (region: Region): Promise<void> => {
     try {
-      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, engine, allowCpu });
+      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, engine, allowCpu, wholeBox });
+      // 没擦成（失败 / 超时 / 被中断）：保留原文像素，这张图只是给模型看的对照图。
+      if (!erased.ok) return;
       const cropX = (region.x / 100) * imgW;
       const cropY = (region.y / 100) * imgH;
       const patch = erasedPatchRect(erased.roi, {
@@ -848,6 +894,10 @@ export interface CompositeResult {
    *  that overflows the box stays visible (user can then shrink font size). */
   marginXPct: number;
   marginYPct: number;
+  /** 这一格**该擦但没擦成**（请求失败 / 超时 / 被「中断擦除」闸门拦下）。
+   *  此时 `url` 为空串、没有任何贴图产出 —— 调用方必须**跳过整个写回**（保留点击
+   *  前的贴图与状态），绝不能按「没什么可渲染」去拆贴图。 */
+  eraseFailed?: boolean;
 }
 
 /**
@@ -899,7 +949,14 @@ export const compositeRegionPatch = async (
   eraseEngine: 'local' | 'flux' = 'local',
   /** 无 CUDA 时仍用 CPU 跑 FLUX（AppConfig.fluxAllowCpu）。**不进缓存键** ——
    *  它只决定「没有 CUDA 的机器上放不放行」，同一台机器上设备不会因此改变。 */
-  fluxAllowCpu = false
+  fluxAllowCpu = false,
+  /** 「整块擦除」（AppConfig.eraseWholeBox）。同样**照进擦除缓存键** —— 切开关
+   *  必须重新擦一遍，否则会拿掩码擦除的旧结果冒充整块擦除的。**只对 FLUX 生效**，
+   *  键里按「引擎是 flux 且开关开」算。 */
+  eraseWholeBox = false,
+  /** 擦除请求的生命周期回调（只在真的发起 `/erase` 时触发；缓存命中不发）。
+   *  调用方用它把这一格标成「擦除中」。 */
+  opts?: { onEraseState?: (state: 'start' | 'done' | 'failed') => void }
 ): Promise<CompositeResult | null> => {
   // AI「擦除」产物本身就是这一格的画面：即使这一格现在没有字、没有擦除、没有
   // 画笔（例如刚点了「冻结翻译」把译文撤出来），也必须继续出图 —— 否则贴图会被
@@ -939,7 +996,7 @@ export const compositeRegionPatch = async (
     // （被白描边稀释成淡粉/淡红的那些）必须全部作废，不能继续复用。
     // mm = 手动涂抹掩码的版本（Region.manualEraseRev）：每涂一笔 +1，撤销回退 ——
     // 掩码变了必须重擦，否则同几何会拿旧结果冒充新掩码的。
-    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}|mm${region.manualEraseRev ?? 0}`;
+    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}|mm${region.manualEraseRev ?? 0}|wb${eraseEngine === 'flux' && eraseWholeBox ? 1 : 0}`;
     let entry = erasedCache.get(region.id);
     if (!entry || entry.geomKey !== key) {
       // 持久层优先：同一几何上次会话已经擦过（图库是恢复出来的，几何一模一样），
@@ -953,7 +1010,8 @@ export const compositeRegionPatch = async (
       } else {
         // 几何 / kind / 参数 / 算法全在 eraseRegionRoi 里，和「翻译前预擦除整页」
         // 共用同一份实现 —— 擦除判定成立的前提就是两处擦出来的像素一致。
-        const { canvas: eraseCanvas, stats } = await eraseRegionRoi(imageEl, region, {
+        opts?.onEraseState?.('start');
+        const erasedRoi = await eraseRegionRoi(imageEl, region, {
           imgW,
           imgH,
           contextBubbles,
@@ -964,7 +1022,20 @@ export const compositeRegionPatch = async (
           wantInk: !!autoTextColor,
           engine: eraseEngine,
           allowCpu: fluxAllowCpu,
+          wholeBox: eraseWholeBox,
         });
+        const { canvas: eraseCanvas, stats } = erasedRoi;
+        if (!erasedRoi.ok) {
+          // 没擦成：canvas 里还是原文像素。绝不能把它编码成「擦除底图」缓存 / 落盘
+          // —— 那会让贴图变成「原文 + 译文叠字」，而状态还写着已擦除。
+          opts?.onEraseState?.('failed');
+          if (entry) {
+            releaseObjectURL(entry.url);
+            erasedCache.delete(region.id);
+          }
+          return { url: '', marginXPct: 0, marginYPct: 0, eraseFailed: true };
+        }
+        opts?.onEraseState?.('done');
         // 编码成 WebP（见 ERASE_IMAGE_TYPE）：这份 ROI 只算一次、之后被反复重画，
         // 但只会被编码这一次，所以有损编码不会累积；PNG 的编码耗时和落盘体积都不划算。
         const blob = await canvasToBlob(eraseCanvas, ERASE_IMAGE_TYPE, ERASE_IMAGE_QUALITY);

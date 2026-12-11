@@ -21,6 +21,12 @@ import {
 } from '../services/mangaEditor';
 import { editorFontStack, ensureEditorFontLoaded, fontIdFromStack } from '../services/fontService';
 import { runWithConcurrency } from '../services/concurrencyUtils';
+import { t } from '../services/translations';
+import {
+  abortEraseRequests,
+  resumeEraseRequests,
+  isEraseStopped,
+} from '../services/textErase';
 import {
   loadEraseRecord,
   saveEraseRecord,
@@ -264,6 +270,30 @@ interface ManualStrokeEntry {
   touchedIds: string[];
 }
 
+/**
+ * 一次显式擦除动作的快照：动作把这一格从 `prev` 改成 `next`。
+ * `/erase` 失败或被中断时按它回退 —— **只回退擦除相关字段**（见 revertEraseFields），
+ * 且只在「当前值仍等于 next」时才回退，等待期间用户改过的东西一律不动。
+ */
+interface EraseSnapshot {
+  prev: Region;
+  next: Region;
+  /** 涂抹擦除那一笔（回退时要把这一笔从撤销栈摘掉，并删掉它自动补出来的框）。 */
+  stroke?: ManualStrokeEntry;
+}
+
+/** 擦除失败 / 中断时会被回退的字段。其余字段（字、字号、颜色、几何……）一律不动。 */
+const revertEraseFields = (current: Region, snap: EraseSnapshot): Region => {
+  const out = { ...current };
+  if (Object.is(current.editorErased, snap.next.editorErased)) out.editorErased = snap.prev.editorErased;
+  if (Object.is(current.editorFrozenText, snap.next.editorFrozenText)) out.editorFrozenText = snap.prev.editorFrozenText;
+  if (Object.is(current.editorFrozenByErase, snap.next.editorFrozenByErase)) out.editorFrozenByErase = snap.prev.editorFrozenByErase;
+  if (Object.is(current.editorText, snap.next.editorText)) out.editorText = snap.prev.editorText;
+  if (Object.is(current.manualEraseMask, snap.next.manualEraseMask)) out.manualEraseMask = snap.prev.manualEraseMask;
+  if (Object.is(current.manualEraseRev, snap.next.manualEraseRev)) out.manualEraseRev = snap.prev.manualEraseRev;
+  return out;
+};
+
 interface UseMangaEditorParams {
   images: UploadedImage[];
   updateImage: (id: string, updater: (img: UploadedImage) => UploadedImage) => void;
@@ -406,6 +436,113 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    *  同一几何只打一次 /erase，避免每次重绘都重复请求。 */
   const inkFetchRef = useRef<Set<string>>(new Set());
 
+  /**
+   * Drop a region's cached erased base (the blob URL + the decoded copy).
+   *
+   * The cache is only advisory: it invalidates on geometry / original-vs-AI-base
+   * change, so it must be dropped EXPLICITLY when the user takes an erasure back
+   * — otherwise re-erasing the same box would silently reuse the stale result
+   * and never ask the backend again (a backend algorithm update or a residue-y
+   * pass would stay on screen forever).
+   *
+   * 落盘的那份一起删：这个方法就是「用户主动要求重擦」的信号（撤回擦除 / 冻结 /
+   * 重置），留着持久记录会让同一个几何永远命中旧结果，用户的重擦点了也没用。
+   */
+  const dropErasedCache = useCallback((regionId: string) => {
+    const entry = erasedCacheRef.current.get(regionId);
+    if (entry) {
+      releaseObjectURL(entry.url);
+      erasedCacheRef.current.delete(regionId);
+    }
+    void deleteEraseRecordsForRegion(regionId);
+  }, []);
+
+  // ── 擦除中 / 失败回退 ──────────────────────────────────────────────────
+  //
+  // FLUX 一框 5.5s：点下「擦除原文」到 /erase 返回 200 之间，这一格必须显示成
+  // 「擦除中」而不是「已擦除」；请求失败或被「中断擦除」闸门拦下时，这一格要回到
+  // 点击之前的状态（数据字段按快照回退，画面保留点击前的贴图 —— 合成结果整个不写回）。
+  /** 正在等 /erase 的框（徽标显示「擦除中」、单框按钮禁用、工具条显示中断按钮）。 */
+  const [erasingIds, setErasingIds] = useState<Set<string>>(() => new Set());
+  /** 「中断擦除」闸门当前是否处于已中断状态（工具条据此显示「恢复」）。 */
+  const [eraseStopped, setEraseStopped] = useState(false);
+  /** `imageId|regionId` → 未结算的擦除快照。 */
+  const eraseSnapshotRef = useRef<Map<string, EraseSnapshot>>(new Map());
+  /** regionId → 回退纪元。回退一次 +1；期间在飞的合成结果写回前对不上就作废。 */
+  const revertEpochRef = useRef<Map<string, number>>(new Map());
+
+  const markErasing = useCallback((regionId: string) => {
+    setErasingIds(prev => {
+      if (prev.has(regionId)) return prev;
+      const next = new Set(prev);
+      next.add(regionId);
+      return next;
+    });
+  }, []);
+
+  const clearErasing = useCallback((regionId: string) => {
+    setErasingIds(prev => {
+      if (!prev.has(regionId)) return prev;
+      const next = new Set(prev);
+      next.delete(regionId);
+      return next;
+    });
+  }, []);
+
+  /**
+   * 记一次显式擦除动作（改状态**之前**调）：prev = 改之前，next = 改之后。
+   * 同框上一笔还没结算时**保留最初的 prev、只更新 next** —— 连点两次擦除后失败，
+   * 要退回到第一次点击之前，而不是第二次。
+   */
+  const recordEraseSnapshot = useCallback((
+    imageId: string,
+    prev: Region,
+    next: Region,
+    stroke?: ManualStrokeEntry
+  ) => {
+    const key = `${imageId}|${prev.id}`;
+    const existing = eraseSnapshotRef.current.get(key);
+    eraseSnapshotRef.current.set(key, { prev: existing?.prev ?? prev, next, stroke });
+    markErasing(prev.id);
+  }, [markErasing]);
+
+  /** 中断：正在飞的与之后排队的 /erase 请求全部作废（见 services/textErase）。 */
+  const abortErase = useCallback(() => {
+    abortEraseRequests();
+    setEraseStopped(true);
+  }, []);
+
+  /** 放行（任何显式擦除动作 / 工具条的「恢复」按钮）。 */
+  const resumeErase = useCallback(() => {
+    resumeEraseRequests();
+    setEraseStopped(false);
+  }, []);
+
+  /** 这一格的擦除没擦成：回退字段 + 丢缓存 + 作废期间在飞的合成结果。 */
+  const revertErasedRegion = useCallback((imageId: string, regionId: string) => {
+    const key = `${imageId}|${regionId}`;
+    const snap = eraseSnapshotRef.current.get(key);
+    eraseSnapshotRef.current.delete(key);
+    revertEpochRef.current.set(regionId, (revertEpochRef.current.get(regionId) ?? 0) + 1);
+    // 失败的 ROI 绝不能留在缓存 / 落盘里：下次重试必须真的重新请求。
+    dropErasedCache(regionId);
+    if (!snap) return;
+    if (snap.stroke) {
+      const stack = strokeStackRef.current;
+      const i = stack.indexOf(snap.stroke);
+      if (i >= 0) stack.splice(i, 1);
+    }
+    const created = new Set(snap.stroke?.createdIds ?? []);
+    updateImage(imageId, current => ({
+      ...current,
+      regions: current.regions
+        .filter(r => !created.has(r.id))
+        .map(r => (r.id === regionId ? revertEraseFields(r, snap) : r)),
+    }));
+    // 显式动作被回退才提示（副作用触发的重擦没有快照，不打扰）。
+    setErrorMsg(t(configRef.current.language, 'eraseReverted'));
+  }, [dropErasedCache, updateImage, setErrorMsg]);
+
   // Release all cached erased bases on unmount.
   useEffect(() => {
     const cache = erasedCacheRef.current;
@@ -503,11 +640,12 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    * imagesRef lags one React commit behind updateImage — without it the
    * first recomposite after a state flip would read the stale editor fields.
    */
-  const recompositeRegion = useCallback(async (imageId: string, regionId: string, regionOverride?: Region) => {
+  const recompositeRegionInner = useCallback(async (imageId: string, regionId: string, regionOverride?: Region) => {
     const img = getImage(imageId);
     const region = regionOverride ?? img?.regions.find(r => r.id === regionId);
     if (!img || !region) return;
     if (isAiOwned(region)) return;
+    const epochAtStart = revertEpochRef.current.get(regionId) ?? 0;
 
     // 该区域指定了特殊字体（dock 手选 / AI 自动识别 / 会话恢复）时先确保字体
     // 已加载：字体没就位时 canvas 量的是兜底字体的字宽，自动字号会算错、贴图也会
@@ -551,8 +689,21 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         buildErasePersist(imageId, !!img.appliedAsOriginal),
         !!configRef.current.detectionTextMask,
         configRef.current.eraseEngine,
-        configRef.current.fluxAllowCpu
+        configRef.current.fluxAllowCpu,
+        !!configRef.current.eraseWholeBox,
+        { onEraseState: (state) => { if (state === 'start') markErasing(regionId); } }
       );
+      // 擦除没擦成（失败 / 超时 / 被「中断擦除」闸门拦下）：这一格回到点击擦除之前
+      // 的状态，**整个合成结果都不写回** —— 画面停在点击前的贴图，绝不能出现
+      // 「原文 + 译文叠字」却标着已擦除。
+      if (result?.eraseFailed) {
+        revertErasedRegion(imageId, regionId);
+        return;
+      }
+      // 擦成了（或这一趟根本没发起擦除）：这一格的快照结清。
+      eraseSnapshotRef.current.delete(`${imageId}|${regionId}`);
+      // 期间这一格发生过回退 → 本次合成结果已经过期（它用的是回退前的 region），作废。
+      if ((revertEpochRef.current.get(regionId) ?? 0) !== epochAtStart) return;
       const url = result?.url ?? null;
       // 自动取色量到的墨色写回区域：本版贴图已经用它画过了（合成器先擦除再
       // 排版），所以这里只是把同一个值落到数据上 —— dock 的色块、画笔预览、
@@ -709,7 +860,23 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       console.error('Editor composite failed', e);
       setErrorMsg('Editor composite failed: ' + (e?.message || e));
     }
-  }, [getImage, updateImage, setErrorMsg, buildErasePersist]);
+  }, [getImage, updateImage, setErrorMsg, buildErasePersist, markErasing, revertErasedRegion]);
+
+  /**
+   * 对外入口：不管这一趟怎么收场（早退 / 抛错 / 成功），都把这一格从「擦除中」里
+   * 摘掉 —— 涂抹 / 重新擦除这些路径是直接 await 它的，没有 runRecomposite 那一层。
+   */
+  const recompositeRegion = useCallback(async (
+    imageId: string,
+    regionId: string,
+    regionOverride?: Region
+  ) => {
+    try {
+      await recompositeRegionInner(imageId, regionId, regionOverride);
+    } finally {
+      clearErasing(regionId);
+    }
+  }, [recompositeRegionInner, clearErasing]);
 
   /** Run one composite, tracking the region as "compositing" while it runs. */
   const runRecomposite = useCallback((imageId: string, regionId: string, regionOverride?: Region) => {
@@ -909,27 +1076,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     }
   }, [images, updateImage]);
 
-  /**
-   * Drop a region's cached erased base (the blob URL + the decoded copy).
-   *
-   * The cache is only advisory: it invalidates on geometry / original-vs-AI-base
-   * change, so it must be dropped EXPLICITLY when the user takes an erasure back
-   * — otherwise re-erasing the same box would silently reuse the stale result
-   * and never ask the backend again (a backend algorithm update or a residue-y
-   * pass would stay on screen forever).
-   *
-   * 落盘的那份一起删：这个方法就是「用户主动要求重擦」的信号（撤回擦除 / 冻结 /
-   * 重置），留着持久记录会让同一个几何永远命中旧结果，用户的重擦点了也没用。
-   */
-  const dropErasedCache = useCallback((regionId: string) => {
-    const entry = erasedCacheRef.current.get(regionId);
-    if (entry) {
-      releaseObjectURL(entry.url);
-      erasedCacheRef.current.delete(regionId);
-    }
-    void deleteEraseRecordsForRegion(regionId);
-  }, []);
-
   // AI「擦除」产物 vs 编辑器的擦除缓存：本框拿到 AI 抹干净的底图后，编辑器那份
   // 泛洪擦除结果就作废了（合成器对 aiErasedBase 根本不会再擦）。
   // 这里**只丢缓存、不写任何状态** —— 清图层与自动解冻由上面那个「擦除底图接手」
@@ -986,12 +1132,17 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     // React commits, and reading the store back at that point would compose the
     // PREVIOUS content (the "picture is one edit behind" bug).
     const nextRegion = target ? freezeErasedIfNeeded(mergeEditorUpdates(target, updates), updates) : undefined;
+    // 显式「擦除原文」：放行中断闸门 + 记快照（失败 / 中断时按它回退）。
+    if (updates.editorErased === true && target && nextRegion) {
+      resumeErase();
+      recordEraseSnapshot(imageId, target, nextRegion);
+    }
     updateImage(imageId, img => ({
       ...img,
       regions: img.regions.map(r => (r.id === regionId ? freezeErasedIfNeeded(mergeEditorUpdates(r, updates), updates) : r)),
     }));
     scheduleRecomposite(imageId, regionId, opts?.debounceMs, nextRegion);
-  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded]);
+  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded, resumeErase, recordEraseSnapshot]);
 
   /**
    * 批量编辑：对一批框施加同一套 editor 字段更新（多选面板用）。
@@ -1020,7 +1171,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       if (!updates || Object.keys(updates).length === 0) continue;
       // 撤回擦除（editorErased: false）与单框路径一样要丢掉擦除缓存。
       if (updates.editorErased === false) dropErasedCache(r.id);
-      nextById.set(r.id, freezeErasedIfNeeded(mergeEditorUpdates(r, updates), updates));
+      const next = freezeErasedIfNeeded(mergeEditorUpdates(r, updates), updates);
+      // 批量「擦除原文」：放行中断闸门 + 逐框记快照。
+      if (updates.editorErased === true) {
+        resumeErase();
+        recordEraseSnapshot(imageId, r, next);
+      }
+      nextById.set(r.id, next);
     }
     if (nextById.size === 0) return 0;
     updateImage(imageId, current => ({
@@ -1032,18 +1189,20 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       scheduleRecomposite(imageId, id, opts?.debounceMs, nr);
     }
     return nextById.size;
-  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded]);
+  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded, resumeErase, recordEraseSnapshot]);
 
   /** Drop the per-region erase cache + any pending composite (region deleted). */
   const dropRegionCache = useCallback((imageId: string, regionId: string) => {
     dropErasedCache(regionId);
+    clearErasing(regionId);
+    eraseSnapshotRef.current.delete(`${imageId}|${regionId}`);
     const key = `${imageId}|${regionId}`;
     const timer = debounceRef.current.get(key);
     if (timer) {
       clearTimeout(timer);
       debounceRef.current.delete(key);
     }
-  }, [dropErasedCache]);
+  }, [dropErasedCache, clearErasing]);
 
   // ── 涂抹擦除（主画布手动补涂） ──────────────────────────────────────
   //
@@ -1145,6 +1304,14 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       createdIds: created.map(r => r.id),
       touchedIds: touched.map(t => t.id),
     });
+    const entry = strokeStackRef.current[strokeStackRef.current.length - 1];
+    // 记快照（失败 / 中断时回退：掩码 / rev / editorErased 还原，自动补的框删掉，
+    // 这一笔也从撤销栈摘掉）。
+    for (const t of touched) {
+      const before = img.regions.find(r => r.id === t.id);
+      if (before) recordEraseSnapshot(stroke.imageId, before, t.next, entry);
+    }
+    for (const r of created) recordEraseSnapshot(stroke.imageId, r, r, entry);
 
     const nextById = new Map<string, Region>(touched.map(t => [t.id, t.next] as [string, Region]));
     updateImage(stroke.imageId, current => ({
@@ -1160,7 +1327,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       dropErasedCache(r.id);
       await recompositeRegion(stroke.imageId, r.id, r);
     }
-  }, [getImage, updateImage, dropErasedCache, recompositeRegion]);
+  }, [getImage, updateImage, dropErasedCache, recompositeRegion, recordEraseSnapshot]);
 
   const runManualUndo = useCallback(async (imageId: string) => {
     const stack = strokeStackRef.current;
@@ -1201,10 +1368,12 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       if (r.processedImageUrl) releaseObjectURL(r.processedImageUrl);
     }
     for (const [id, next] of restored) {
+      const before = img.regions.find(r => r.id === id);
+      if (before) recordEraseSnapshot(imageId, before, next);
       dropErasedCache(id);
       await recompositeRegion(imageId, id, next);
     }
-  }, [getImage, updateImage, dropErasedCache, dropRegionCache, recompositeRegion]);
+  }, [getImage, updateImage, dropErasedCache, dropRegionCache, recompositeRegion, recordEraseSnapshot]);
 
   const runManualClear = useCallback(async (imageId: string) => {
     const img = getImage(imageId);
@@ -1215,11 +1384,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     strokeStackRef.current = strokeStackRef.current.filter(e => e.imageId !== imageId);
     const nextById = new Map<string, Region>();
     for (const r of touched) {
-      nextById.set(r.id, {
+      const next: Region = {
         ...r,
         manualEraseMask: undefined,
         manualEraseRev: (r.manualEraseRev ?? 0) + 1,
-      });
+      };
+      nextById.set(r.id, next);
+      recordEraseSnapshot(imageId, r, next);
     }
     updateImage(imageId, current => ({
       ...current,
@@ -1229,18 +1400,21 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       dropErasedCache(id);
       await recompositeRegion(imageId, id, next);
     }
-  }, [getImage, updateImage, dropErasedCache, recompositeRegion]);
+  }, [getImage, updateImage, dropErasedCache, recompositeRegion, recordEraseSnapshot]);
 
   /** 把一笔（或撤销 / 清空）排进串行队列，返回这一趟跑完的 promise。 */
   const enqueueManualErase = useCallback((job: () => Promise<void>): Promise<void> => {
+    // 用户显式动作：放行中断闸门（队列里之前排着的在出队时再各自判一次）。
+    resumeErase();
     setErasePaintPending(n => n + 1);
     const run = strokeQueueRef.current
-      .then(job)
+      // 出队时已中断 → 这一笔直接不做（状态一个字都不改）。
+      .then(() => (isEraseStopped() ? undefined : job()))
       .catch(e => console.error('涂抹擦除失败', e))
       .finally(() => setErasePaintPending(n => Math.max(0, n - 1)));
     strokeQueueRef.current = run;
     return run;
-  }, []);
+  }, [resumeErase]);
 
   const applyManualEraseStroke = useCallback(
     (stroke: ManualEraseStroke) => enqueueManualErase(() => runManualEraseStroke(stroke)),
@@ -1359,6 +1533,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     ).filter(r => !skipRegionIds?.has(r.id));
     if (targets.length === 0) return;
 
+    // 翻译自带擦除（预擦除整页 + 写回时自动擦除）：用户显式发起，放行中断闸门。
+    resumeErase();
+
     // Batch runs share their controller; single-page runs own one.
     const ownCtrl = outerSignal ? null : new AbortController();
     const signal = outerSignal ?? ownCtrl!.signal;
@@ -1385,6 +1562,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             useTextMask: !!configRef.current.detectionTextMask,
             engine: configRef.current.eraseEngine,
             allowCpu: configRef.current.fluxAllowCpu,
+            wholeBox: !!configRef.current.eraseWholeBox,
             signal,
           });
         } catch (e) {
@@ -1610,7 +1788,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         translateAbortRef.current = null;
       }
     }
-  }, [busy, getImage, recompositeRegion, updateImage, setErrorMsg, pickTranslateTargets, pickExplicitTranslateTargets, onPageTerms, markTranslatingImage]);
+  }, [busy, getImage, recompositeRegion, updateImage, setErrorMsg, pickTranslateTargets, pickExplicitTranslateTargets, onPageTerms, markTranslatingImage, resumeErase]);
 
   /**
    * Manual unfreeze (fix an AI false positive): move the frozen translation
@@ -1638,8 +1816,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       ...current,
       regions: current.regions.map(r => r.id === regionId ? next : r),
     }));
+    // 解冻会把擦除打开：放行中断闸门 + 记快照（失败 / 中断时退回冻结态）。
+    if (next.editorErased) {
+      resumeErase();
+      recordEraseSnapshot(imageId, region, next);
+    }
     await recompositeRegion(imageId, regionId, next);
-  }, [isImageLocked, getImage, recompositeRegion, updateImage]);
+  }, [isImageLocked, getImage, recompositeRegion, updateImage, resumeErase, recordEraseSnapshot]);
 
   /**
    * Manual freeze (the reverse of unfreeze): pull the typeset translation
@@ -2061,11 +2244,16 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     // 所有图片，reeraseAllImages 逐页调用本函数）。
     const freeze = !!configRef.current.freezeErasedBoxes;
     const targets = img.regions.filter(r => isReerasableRegion(r, onlyInsideBubble));
+    // 用户显式动作：放行中断闸门。
+    resumeErase();
     for (const r of targets) {
+      // 中断之后剩下的框一个都不碰（缓存还没丢、状态也没改，画面停在点击前）。
+      if (isEraseStopped()) break;
       dropErasedCache(r.id);
       const frozen = freeze && !r.aiErasedBase && !!r.editorText?.trim()
         ? { ...r, editorFrozenText: r.editorText, editorText: undefined, editorFrozenByErase: true }
         : null;
+      recordEraseSnapshot(imageId, r, frozen ?? r);
       if (frozen) {
         updateImage(imageId, current => ({
           ...current,
@@ -2074,7 +2262,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       }
       await recompositeRegion(imageId, r.id, frozen ?? undefined);
     }
-  }, [getImage, dropErasedCache, recompositeRegion, updateImage]);
+  }, [getImage, dropErasedCache, recompositeRegion, updateImage, resumeErase, recordEraseSnapshot]);
 
   /** 重新擦除 on the current image. */
   const reeraseImage = useCallback(async (imageId: string) => {
@@ -2284,6 +2472,10 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     erasedBaseCompositedRef.current.clear();
     // 涂抹擦除的撤销栈记的是「上一版掩码」，图库整体换掉后那些 id 可能指向别的图。
     strokeStackRef.current = [];
+    // 「擦除中」与未结算的擦除快照同理：换了一份图库后一律作废。
+    setErasingIds(prev => (prev.size === 0 ? prev : new Set()));
+    eraseSnapshotRef.current.clear();
+    revertEpochRef.current.clear();
     setComputedFontSizes(prev => (Object.keys(prev).length === 0 ? prev : {}));
   }, []);
 
@@ -2300,6 +2492,10 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     clearManualErase,
     manualUndoDepthOf,
     erasePaintPending,
+    erasingIds,
+    eraseStopped,
+    abortErase,
+    resumeErase,
     translateImageRegions,
     translateAllImages,
     translateSingleImage,

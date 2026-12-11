@@ -162,6 +162,9 @@ const DEFAULT_CONFIG: AppConfig = {
   eraseEngine: 'local',
   // 无 CUDA 时默认让后端直接拒绝 FLUX（CPU 实测 236s/框），头铁用户自己勾开。
   fluxAllowCpu: false,
+  // 整块擦除默认开：实测对 FLUX 远好于掩码（掩码漏掉的字一律被重画）。只对 FLUX
+  // 生效 —— 本地引擎在渐变 / 网点 / 画面上会整格糊掉，所以它永远走掩码。
+  eraseWholeBox: true,
   
   // New Logic Toggle
   useFullImageMasking: false,
@@ -333,6 +336,11 @@ export function useConfig() {
         // 无 CUDA 时是否仍用 CPU 跑 FLUX：存量配置一律关闭（默认让后端快速拒绝）
         if (typeof migratedConfig.fluxAllowCpu !== 'boolean') {
             migratedConfig.fluxAllowCpu = false;
+        }
+
+        // 整块擦除：存量配置里没有这个键（功能未发布过），一律按默认开处理
+        if (typeof migratedConfig.eraseWholeBox !== 'boolean') {
+            migratedConfig.eraseWholeBox = true;
         }
 
         // Ensure translation prompt cache slots exist

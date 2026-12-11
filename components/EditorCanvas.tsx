@@ -132,6 +132,8 @@ interface EditorCanvasProps {
   eraseBrushMode?: boolean;
   eraseBrushSize?: number;
   onEraseStroke?: (stroke: { canvas: HTMLCanvasElement; bbox: { x: number; y: number; w: number; h: number } }) => void;
+  /** 正在等 `/erase` 返回的框：徽标显示「擦除中」而不是「已擦除」。 */
+  erasingRegionIds?: Set<string>;
 }
 
 /**
@@ -187,6 +189,7 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
     eraseBrushMode = false,
     eraseBrushSize = 24,
     onEraseStroke,
+    erasingRegionIds,
 }: EditorCanvasProps) => {
   // --- Refs ---
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -1568,15 +1571,21 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
                   const display = isEditMode
                     ? editorRegionDisplay(region, defaultRedrawIntent)
                     : (region.status === 'completed' ? 'completed' as const : 'pending' as const);
-                  if (display === 'pending') return null;
-                  const cls = display === 'completed'
-                    ? 'bg-emerald-100/90 text-emerald-700 border-emerald-200'
-                    : display === 'frozen'
-                      ? 'bg-violet-100/90 text-violet-700 border-violet-200'
-                      : 'bg-sky-100/90 text-sky-700 border-sky-200';
-                  const labelKey = display === 'completed'
-                    ? 'status_completed'
-                    : display === 'frozen' ? 'editorFrozenBadge' : 'editorErasedBadge';
+                  // 正在等 /erase：优先显示「擦除中」（请求返回 200 之前不许显示已擦除）。
+                  const erasing = !!erasingRegionIds?.has(region.id);
+                  if (display === 'pending' && !erasing) return null;
+                  const cls = erasing
+                    ? 'bg-amber-100/90 text-amber-700 border-amber-200'
+                    : display === 'completed'
+                      ? 'bg-emerald-100/90 text-emerald-700 border-emerald-200'
+                      : display === 'frozen'
+                        ? 'bg-violet-100/90 text-violet-700 border-violet-200'
+                        : 'bg-sky-100/90 text-sky-700 border-sky-200';
+                  const labelKey = erasing
+                    ? 'eraseInProgressBadge'
+                    : display === 'completed'
+                      ? 'status_completed'
+                      : display === 'frozen' ? 'editorFrozenBadge' : 'editorErasedBadge';
                   return (
                     <div
                       className={`absolute text-[8px] font-bold px-1 py-0.5 rounded backdrop-blur-md shadow-sm border pointer-events-none select-none z-10 ${cls}`}

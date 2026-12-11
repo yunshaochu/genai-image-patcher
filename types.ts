@@ -741,6 +741,21 @@ export interface AppConfig {
    *  一页 10 框约 40 分钟，峰值约 4.3GB 系统内存（8GB 内存的机器可能换页）。 */
   fluxAllowCpu: boolean;
 
+  /** 「整块擦除」—— 默认开，**只对 FLUX 引擎生效**（本地引擎永远走掩码）。
+   *
+   *  开着时「擦哪儿」不再由泛洪洞检测 / CTD 掩码 / 手动涂抹圈定，而是**整格**
+   *  （框 bbox 内的全部像素）都算要擦：不可能漏字（掩码漏掉的注音、残笔一律被
+   *  重画）。实测对 FLUX 远好于掩码。
+   *
+   *  代价：框内的一切非文字内容也一起没了 —— 整格交给模型重画（耗时不变，仍是
+   *  固定 512 画布），框内的网点 / 插画 / 描边会被换成模型幻觉，大框还会因降采样
+   *  整体发软。框画得越紧越划算：检测框紧贴文字时框里只有字和底色，整块擦反而更
+   *  稳；框画得松（人工框 / 大气泡）就成片损失。
+   *
+   *  本地引擎不跟这一档：它在渐变 / 网点 / 画面上会整格糊成一片（TELEA 从框边往
+   *  里抹），所以 eraseEngine === 'local' 时这个开关完全不生效。 */
+  eraseWholeBox: boolean;
+
   // Logic Switch
   useFullImageMasking: boolean; // Send full image with non-selected areas masked white
   useInvertedMasking: boolean; // New: Selected areas are masked white (AI generates BG), Orginal regions kept.

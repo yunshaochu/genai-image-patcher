@@ -75,6 +75,8 @@ interface EditorDockProps {
   /** regionId → last resolved font size (auto-fit or manual), shown as the
    *  font-size input placeholder so users have a reference for manual sizing. */
   computedFontSizes?: Record<string, number>;
+  /** 正在等 `/erase` 返回的框：擦除按钮显示「擦除中…」并禁用。 */
+  erasingRegionIds?: Set<string>;
   onConfigChange: (key: keyof AppConfig, value: any) => void;
   onUpdateRegion: (regionId: string, updates: {
     editorText?: string;
@@ -568,7 +570,7 @@ const AdvancedBlock: React.FC<{
 // Dock
 // ---------------------------------------------------------------------------
 const EditorDock: React.FC<EditorDockProps> = ({
-  image, images, config, selectedRegionId, onSelectRegion, busy, computedFontSizes,
+  image, images, config, selectedRegionId, onSelectRegion, busy, computedFontSizes, erasingRegionIds,
   selectedRegionIds, onBatchSetDirection, onBatchStepFontSize, onBatchSetColor,
   onBatchSetRotation, onBatchSetOutline, onBatchSetFont, onBatchSetErased, onBatchFreeze,
   onBatchReset, onBatchPickInkColor, batchInkNotice, onBatchReorder,
@@ -1936,8 +1938,9 @@ const EditorDock: React.FC<EditorDockProps> = ({
         <button
           onClick={() => onUpdateRegion(region.id, { editorErased: !region.editorErased }, { debounceMs: DISCRETE_RECOMPOSITE_DEBOUNCE_MS })}
           // aiErasedBase = 本框贴图就是 AI「擦除」产出的干净底图：编辑器不许再擦
-          // （AI 产物绝对优先），按钮直接锁掉。
-          disabled={regionEditLocked || !!region.aiErasedBase}
+          // （AI 产物绝对优先），按钮直接锁掉。擦除请求在飞时同样锁住：这时状态
+          // 还是「擦除中」，再点只会把快照搅乱。
+          disabled={regionEditLocked || !!region.aiErasedBase || !!erasingRegionIds?.has(region.id)}
           title={region.aiErasedBase ? t(lang, 'editorEraseLockedByAi') : undefined}
           className={`w-full px-2 py-1.5 text-[10px] font-bold rounded border transition-colors disabled:opacity-50 ${
             region.editorErased
@@ -1945,7 +1948,9 @@ const EditorDock: React.FC<EditorDockProps> = ({
               : 'bg-skin-primary/10 text-skin-primary border-skin-primary/20 hover:bg-skin-primary/20'
           }`}
         >
-          {region.editorErased ? t(lang, 'editorRestoreRegion') : t(lang, 'editorEraseRegion')}
+          {erasingRegionIds?.has(region.id)
+            ? t(lang, 'editorErasing')
+            : region.editorErased ? t(lang, 'editorRestoreRegion') : t(lang, 'editorEraseRegion')}
         </button>
 
         {/* Freeze-state slot: frozen → held-back translation + unfreeze;

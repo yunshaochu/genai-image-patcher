@@ -83,6 +83,12 @@ interface EraseOptions {
    * 直接 503；带上后超时从 180s 放宽到 10 分钟（CPU 实测 236s/框）。
    */
   allowCpu?: boolean;
+  /**
+   * 「整块擦除」（见 AppConfig.eraseWholeBox）：声明 maskPng 是整格掩码，只圈
+   * 「擦哪儿」、绝不当取色域（整格里大半是底色，量出来的墨色就是底色）。
+   * 本地兜底算法不认掩码，这一档只在后端路径生效。
+   */
+  wholeBox?: boolean;
 }
 
 const DEFAULT_TOLERANCE = 40;
@@ -108,12 +114,44 @@ export interface EraseStats {
   textRatio?: number;
 }
 
-/** 擦除结果。`ok=false` = 这一路没拿到可用输出（离线/超时/坏响应），调用方
+/** 擦除结果。`ok=false` = 这一路没拿到可用输出（离线/超时/坏响应/被中断），调用方
  *  应换下一路策略；`stats` 只在真的量到文字时才有。 */
 export interface EraseOutcome {
   ok: boolean;
   stats?: EraseStats;
+  /** 这次是被「中断擦除」闸门拦下 / abort 掉的（区别于后端报错）。 */
+  aborted?: boolean;
 }
+
+// ── 「中断擦除」闸门 ──────────────────────────────────────────────────────
+//
+// FLUX 一框 5.5s，误点一堆擦除后只能硬等。闸门是一个模块级的「停」标志 + 一个
+// AbortController：abort 之后**正在飞的**请求立刻 abort、**之后排队的**请求直接
+// 不发（返回 ok=false），直到某次显式擦除动作调 resumeEraseRequests() 放行。
+//
+// 刻意做成模块级而不是随请求传 signal：/erase 的调用点散在合成器、预擦除整页、
+// 后台补色里，闸门必须对它们一视同仁；而且「中断」要跨请求持续生效（队列里还没
+// 发出去的也要一起停），单次 signal 做不到。
+//
+// 只拦真擦除：`assessEraseViaBackend`（dry_run=1 判据）不经过这里。
+let eraseStopped = false;
+let eraseGate: AbortController | null = null;
+
+/** 中断：正在飞的与之后排队的 /erase 请求全部作废。 */
+export const abortEraseRequests = (): void => {
+  eraseStopped = true;
+  eraseGate?.abort();
+  eraseGate = null;
+};
+
+/** 放行（用户显式发起一次擦除动作时调用）。 */
+export const resumeEraseRequests = (): void => {
+  eraseStopped = false;
+  eraseGate = new AbortController();
+};
+
+/** 当前是否处于「已中断」状态（队列据此收手，不再继续排新请求）。 */
+export const isEraseStopped = (): boolean => eraseStopped;
 
 /**
  * Erase via the unified Python backend (`POST {base}/erase`, OpenCV
@@ -131,6 +169,9 @@ export const eraseTextInCanvasViaBackend = async (
   options: EraseOptions = {},
   timeoutMs = 20000
 ): Promise<EraseOutcome> => {
+  // 「中断擦除」闸门：中断期间排队的请求一个都不发（见文件顶部）。
+  if (eraseStopped) return { ok: false, aborted: true };
+
   const blob = await new Promise<Blob | null>(r => canvas.toBlob(r, 'image/png'));
   if (!blob) return { ok: false };
 
@@ -145,6 +186,7 @@ export const eraseTextInCanvasViaBackend = async (
   if (options.inkMaskPng) {
     form.append('ink_mask', options.inkMaskPng);
   }
+  if (options.wholeBox) form.append('full_box', '1');
   if (options.wantInk) form.append('want_ink', '1');
   if (options.engine === 'flux') form.append('engine', 'flux');
   // 头铁开关：没它时后端在没有 CUDA 的机器上直接 503（见 server/app.py）。
@@ -155,6 +197,10 @@ export const eraseTextInCanvasViaBackend = async (
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  // 中断闸门：点「中断」时正在飞的请求立刻 abort（超时仍由自己的 controller 管）。
+  const gate = eraseGate;
+  const onGateAbort = () => ctrl.abort();
+  gate?.signal.addEventListener('abort', onGateAbort);
   try {
     const resp = await fetch(`${backendBaseUrl.replace(/\/+$/, '')}/erase`, {
       method: 'POST',
@@ -186,8 +232,9 @@ export const eraseTextInCanvasViaBackend = async (
     bmp.close();
     return { ok: true, stats };
   } catch {
-    return { ok: false };
+    return { ok: false, aborted: eraseStopped };
   } finally {
+    gate?.signal.removeEventListener('abort', onGateAbort);
     clearTimeout(timer);
   }
 };
@@ -282,9 +329,11 @@ export const eraseTextInCanvasAuto = async (
     // 效果，失败时拿本地结果顶替会让人误以为 FLUX 擦得不好。返回 ok=false，
     // 调用方按「这一格没擦」处理。
     if (options.engine === 'flux') {
-      console.error('FLUX erasure failed (backend returned non-image / error)');
-      return { ok: false };
+      if (!res.aborted) console.error('FLUX erasure failed (backend returned non-image / error)');
+      return { ok: false, aborted: res.aborted };
     }
+    // 本地引擎撞上「中断擦除」闸门：同样不回落（用户明确说了别擦）。
+    if (res.aborted) return { ok: false, aborted: true };
     console.warn('Backend erasure unavailable, falling back to local algorithm');
   }
   // 自动取色只认后端量出来的墨色（后端用 comic-text-detector 掩码取样）。

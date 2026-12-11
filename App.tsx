@@ -155,6 +155,10 @@ export default function App() {
       clearManualErase,
       manualUndoDepthOf,
       erasePaintPending,
+      erasingIds,
+      eraseStopped,
+      abortErase,
+      resumeErase,
       translateImageRegions,
       translateAllImages,
       translateSingleImage,
@@ -1461,6 +1465,30 @@ export default function App() {
                       )}
                     </div>
                  )}
+                 {/* 中断擦除：FLUX 一框 5.5s，误点一堆之后只能硬等。点下去之后正在飞的
+                     和之后排队的 /erase 请求全部作废（队列里没发出去的直接不做）。 */}
+                 {isEditorMode && viewMode === 'edit' && (erasingIds.size > 0 || erasePaintPending > 0) && (
+                    <div className="flex gap-1 items-center">
+                      <span className="text-[9px] text-amber-300">
+                        {t(config.language, 'eraseFluxBusy').replace('{n}', String(erasingIds.size))}
+                      </span>
+                      <button
+                        onClick={abortErase}
+                        className="px-2 py-1 text-[10px] font-bold bg-amber-500/90 text-white rounded border border-amber-500 hover:bg-amber-500"
+                      >{t(config.language, 'eraseFluxAbort')}</button>
+                    </div>
+                 )}
+                 {/* 已中断且没有在飞的请求：副作用（改设置 / 拖框）触发的重擦会被闸门挡住，
+                     给一个显式的「恢复」入口。 */}
+                 {isEditorMode && viewMode === 'edit' && eraseStopped && erasingIds.size === 0 && erasePaintPending === 0 && (
+                    <div className="flex gap-1 items-center">
+                      <button
+                        onClick={resumeErase}
+                        className="px-2 py-1 text-[10px] font-bold bg-black/60 text-amber-300 rounded border border-amber-400/50 hover:border-amber-400"
+                        title={t(config.language, 'eraseFluxResumeTip')}
+                      >{t(config.language, 'eraseFluxResume')}</button>
+                    </div>
+                 )}
                  {selectedImage.isSkipped && (
                      <span className="px-3 py-1.5 rounded-full text-xs font-bold bg-zinc-500 text-white border border-zinc-500 backdrop-blur-md shadow-sm">
                         {t(config.language, 'skipped')}
@@ -1560,6 +1588,8 @@ export default function App() {
                     eraseBrushMode={erasePaintActive}
                     eraseBrushSize={eraseBrushSize}
                     onEraseStroke={(stroke) => applyManualEraseStroke({ ...stroke, imageId: selectedImage.id })}
+                    // 正在等 /erase 的框：徽标显示「擦除中」而不是「已擦除」。
+                    erasingRegionIds={isEditorMode ? erasingIds : undefined}
                 />
                 </Profiler>
               )}
@@ -1627,6 +1657,7 @@ export default function App() {
             onSelectAll={handleSelectAllRegions}
             busy={editorBusy}
             computedFontSizes={computedFontSizes}
+            erasingRegionIds={erasingIds}
             onConfigChange={updateConfig}
             onUpdateRegion={(regionId, updates, opts) => updateEditorRegion(selectedImage.id, regionId, updates, opts)}
             onTranslate={() => translateSingleImage(selectedImage.id)}
