@@ -23,7 +23,7 @@ import { sanitizeBook, serializeBook } from './glossaryBook';
  *                     region scalars, and per-blob references)
  *   config.json     – the AppConfig export (same payload as 导出配置)
  *   blobs/<id>/...  – original file, preview, thumbnail, results and every
- *                     region's processed patch / restore mask / brush layer
+ *                     region's processed patch / restore mask
  *
  * Blob fields go in as real ZIP entries; data: URLs are decoded to entries too
  * (they can be large) while http(s): URLs — external resources — stay inline.
@@ -43,10 +43,9 @@ const GLOSSARY_NAME = 'glossary.json';
 type ManifestRef = { type: 'file'; path: string } | { type: 'url'; url: string };
 
 interface WorkStateRegionEntry {
-  scalars: Omit<Region, 'processedImageUrl' | 'restoreMaskUrl' | 'editorBrushUrl'>;
+  scalars: Omit<Region, 'processedImageUrl' | 'restoreMaskUrl'>;
   processed?: ManifestRef;
   restoreMask?: ManifestRef;
-  editorBrush?: ManifestRef;
 }
 
 interface WorkStateImageEntry {
@@ -168,12 +167,11 @@ export async function downloadWorkStateZip(
 
     const regions: WorkStateRegionEntry[] = [];
     for (const r of rec.regions) {
-      const { processed, restoreMask, editorBrush, ...scalars } = r;
+      const { processed, restoreMask, ...scalars } = r;
       regions.push({
         scalars,
         processed: await writePersistable(zip, processed, `${dir}/region-${r.id}-processed.png`),
         restoreMask: await writePersistable(zip, restoreMask, `${dir}/region-${r.id}-mask.png`),
-        editorBrush: await writePersistable(zip, editorBrush, `${dir}/region-${r.id}-brush.png`),
       });
     }
 
@@ -300,12 +298,11 @@ export async function readWorkStateZip(
     const entryRegions = Array.isArray(entry.regions) ? entry.regions : [];
     for (const r of entryRegions) {
       if (!isPlainObject(r) || !isPlainObject(r.scalars) || typeof r.scalars.id !== 'string') continue;
-      const [processed, restoreMask, editorBrush] = await Promise.all([
+      const [processed, restoreMask] = await Promise.all([
         readPersistable(zip, r.processed as ManifestRef),
         readPersistable(zip, r.restoreMask as ManifestRef),
-        readPersistable(zip, r.editorBrush as ManifestRef),
       ]);
-      regions.push({ ...(r.scalars as RegionRecord), processed, restoreMask, editorBrush });
+      regions.push({ ...(r.scalars as RegionRecord), processed, restoreMask });
     }
 
     const record: ImageRecord = {

@@ -30,10 +30,9 @@ const META_KEY = 'session';
  *  ZIP instead of IndexedDB. */
 export type PersistableUrl = Blob | string | undefined;
 
-export type RegionRecord = Omit<Region, 'processedImageUrl' | 'restoreMaskUrl' | 'editorBrushUrl' | 'aiEraseBaseUrl'> & {
+export type RegionRecord = Omit<Region, 'processedImageUrl' | 'restoreMaskUrl' | 'aiEraseBaseUrl'> & {
   processed?: PersistableUrl;
   restoreMask?: PersistableUrl;
-  editorBrush?: PersistableUrl;
   /** AI「擦除」产物的干净底图（见 Region.aiEraseBaseUrl）。 */
   aiEraseBase?: PersistableUrl;
 };
@@ -156,14 +155,13 @@ export async function serializeImage(img: UploadedImage): Promise<ImageRecord> {
   ]);
   const regions: RegionRecord[] = await Promise.all(
     img.regions.map(async (r) => {
-      const { processedImageUrl, restoreMaskUrl, editorBrushUrl, aiEraseBaseUrl, ...scalars } = r;
-      const [processed, restoreMask, editorBrush, aiEraseBase] = await Promise.all([
+      const { processedImageUrl, restoreMaskUrl, aiEraseBaseUrl, ...scalars } = r;
+      const [processed, restoreMask, aiEraseBase] = await Promise.all([
         urlToPersistable(processedImageUrl),
         urlToPersistable(restoreMaskUrl),
-        urlToPersistable(editorBrushUrl),
         urlToPersistable(aiEraseBaseUrl),
       ]);
-      return { ...scalars, processed, restoreMask, editorBrush, aiEraseBase };
+      return { ...scalars, processed, restoreMask, aiEraseBase };
     })
   );
   return {
@@ -195,12 +193,15 @@ export function deserializeImage(rec: ImageRecord): UploadedImage {
   const finalResultUrl = persistableToUrl(rec.finalResult);
   const fullAiResultUrl = persistableToUrl(rec.fullAi);
   const regions: Region[] = rec.regions.map((r) => {
-    const { processed, restoreMask, editorBrush, aiEraseBase, ...scalars } = r;
+    const { processed, restoreMask, aiEraseBase, ...scalars } = r;
     // OCR 功能已移除：老会话里 ocrText 存的是「识别出的原文」，迁到 sourceText
     // 继续展示；其余 OCR 痕迹（加载态）直接丢弃。
     const legacyOcrText = (scalars as any).ocrText as string | undefined;
     delete (scalars as any).ocrText;
     delete (scalars as any).isOcrLoading;
+    // 「画笔修补」模式已移除：老会话 / 老工作状态里残留的画笔层直接丢掉。
+    delete (scalars as any).editorBrush;
+    delete (scalars as any).editorBrushUrl;
     // 迁移：把旧版塞在 customPrompt 里的 marker 译文块拆到 customTranslation。
     const trans = migratePromptToTranslation(scalars.customPrompt);
     return {
@@ -212,7 +213,6 @@ export function deserializeImage(rec: ImageRecord): UploadedImage {
       status: scalars.status === 'processing' ? 'pending' : scalars.status,
       processedImageUrl: persistableToUrl(processed),
       restoreMaskUrl: persistableToUrl(restoreMask),
-      editorBrushUrl: persistableToUrl(editorBrush),
       aiEraseBaseUrl: persistableToUrl(aiEraseBase),
     };
   });

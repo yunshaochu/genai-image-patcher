@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppConfig, Region, UploadedImage, RedrawIntent, effectiveIntentOf, EMPTY_TEXT_MARK, isTranslationHandled } from '../types';
+import { AppConfig, Region, RegionTextMask, UploadedImage, RedrawIntent, effectiveIntentOf, EMPTY_TEXT_MARK, isTranslationHandled } from '../types';
 import { loadImage, releaseObjectURL, cloneObjectUrl } from '../services/imageUtils';
 import { translateEditorRegions } from '../services/editorTranslate';
 import { PageTerm } from '../services/glossaryBook';
@@ -13,8 +13,11 @@ import {
   syncBubbleStatuses,
   eraseBaseUrlOf,
   buildErasedPageCanvas,
+  regionToPx,
+  maskBitmap,
   ErasedCacheEntry,
   EraseCachePersist,
+  PxRect,
 } from '../services/mangaEditor';
 import { editorFontStack, ensureEditorFontLoaded, fontIdFromStack } from '../services/fontService';
 import { runWithConcurrency } from '../services/concurrencyUtils';
@@ -128,6 +131,139 @@ const buildEditorBase = async (
   return base;
 };
 
+/** 「涂抹擦除」松手时 EditorCanvas 交过来的一笔。 */
+export interface ManualEraseStroke {
+  imageId: string;
+  /** 本笔像素（白 = 要擦），整页 preview 尺寸的画布（与擦除源图同分辨率）。 */
+  canvas: HTMLCanvasElement;
+  /** 本笔在整页像素坐标系里的包围盒。 */
+  bbox: PxRect;
+}
+
+/** 新建框时四周留的边距：与 resolveEraseRect 的 ERASE_EXPAND_PX 同值，让擦除 ROI
+ *  的边界落在框外一点（否则泛洪的「外部可达」从框边起算，框边的字擦不掉）。 */
+const MANUAL_REGION_MARGIN_PX = 8;
+
+/** leftover 里小于这么多像素的连通域当噪点丢掉，不为它单独开一个框。 */
+const MANUAL_MIN_COMPONENT_AREA = 12;
+
+const canvasToPngBase64 = (canvas: HTMLCanvasElement): string =>
+  canvas.toDataURL('image/png').split(',')[1] || '';
+
+/** 旧的手动掩码 ∪ 本笔 → 新掩码（页锚定 rect，黑底白字）。 */
+const mergeManualMask = async (
+  imgW: number,
+  imgH: number,
+  old: RegionTextMask | undefined,
+  stroke: ManualEraseStroke
+): Promise<RegionTextMask> => {
+  const { bbox } = stroke;
+  const oldRect = old
+    ? {
+        x: (old.rect.x / 100) * imgW,
+        y: (old.rect.y / 100) * imgH,
+        w: Math.max(1, (old.rect.w / 100) * imgW),
+        h: Math.max(1, (old.rect.h / 100) * imgH),
+      }
+    : null;
+  const x1 = Math.max(0, Math.floor(Math.min(bbox.x, oldRect ? oldRect.x : bbox.x)));
+  const y1 = Math.max(0, Math.floor(Math.min(bbox.y, oldRect ? oldRect.y : bbox.y)));
+  const x2 = Math.min(imgW, Math.ceil(Math.max(bbox.x + bbox.w, oldRect ? oldRect.x + oldRect.w : bbox.x + bbox.w)));
+  const y2 = Math.min(imgH, Math.ceil(Math.max(bbox.y + bbox.h, oldRect ? oldRect.y + oldRect.h : bbox.y + bbox.h)));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, x2 - x1);
+  canvas.height = Math.max(1, y2 - y1);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not get canvas context');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (oldRect) {
+    const bmp = await maskBitmap(old!.png);
+    if (bmp) {
+      ctx.drawImage(bmp, oldRect.x - x1, oldRect.y - y1, oldRect.w, oldRect.h);
+      bmp.close();
+    }
+  }
+  ctx.drawImage(
+    stroke.canvas,
+    bbox.x, bbox.y, bbox.w, bbox.h,
+    bbox.x - x1, bbox.y - y1, bbox.w, bbox.h
+  );
+  return {
+    png: canvasToPngBase64(canvas),
+    rect: {
+      x: (x1 / imgW) * 100,
+      y: (y1 / imgH) * 100,
+      w: (canvas.width / imgW) * 100,
+      h: (canvas.height / imgH) * 100,
+    },
+  };
+};
+
+/**
+ * 本笔里**没被任何受影响框盖住**的像素（要拿去自动补框）。
+ * 返回切到本笔 bbox 的画布（透明 = 不属于 leftover）+ 各连通域的 bbox（局部坐标）。
+ */
+const leftoverComponents = (
+  stroke: ManualEraseStroke,
+  boxes: { x1: number; y1: number; x2: number; y2: number }[]
+): { canvas: HTMLCanvasElement; comps: PxRect[] } => {
+  const { bbox } = stroke;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bbox.w));
+  canvas.height = Math.max(1, Math.round(bbox.h));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { canvas, comps: [] };
+  ctx.drawImage(stroke.canvas, bbox.x, bbox.y, bbox.w, bbox.h, 0, 0, canvas.width, canvas.height);
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = '#000';
+  for (const b of boxes) {
+    ctx.fillRect(b.x1 - bbox.x, b.y1 - bbox.y, b.x2 - b.x1, b.y2 - b.y1);
+  }
+  const w = canvas.width;
+  const h = canvas.height;
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const seen = new Uint8Array(w * h);
+  const comps: PxRect[] = [];
+  const stack: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    if (seen[i] || data[i * 4 + 3] < 128) continue;
+    let x1 = i % w;
+    let x2 = x1;
+    let y1 = Math.floor(i / w);
+    let y2 = y1;
+    let area = 0;
+    seen[i] = 1;
+    stack.push(i);
+    while (stack.length) {
+      const p = stack.pop() as number;
+      const px = p % w;
+      const py = Math.floor(p / w);
+      area++;
+      if (px < x1) x1 = px;
+      if (px > x2) x2 = px;
+      if (py < y1) y1 = py;
+      if (py > y2) y2 = py;
+      if (px > 0) { const q = p - 1; if (!seen[q] && data[q * 4 + 3] >= 128) { seen[q] = 1; stack.push(q); } }
+      if (px < w - 1) { const q = p + 1; if (!seen[q] && data[q * 4 + 3] >= 128) { seen[q] = 1; stack.push(q); } }
+      if (py > 0) { const q = p - w; if (!seen[q] && data[q * 4 + 3] >= 128) { seen[q] = 1; stack.push(q); } }
+      if (py < h - 1) { const q = p + w; if (!seen[q] && data[q * 4 + 3] >= 128) { seen[q] = 1; stack.push(q); } }
+    }
+    if (area >= MANUAL_MIN_COMPONENT_AREA) {
+      comps.push({ x: x1, y: y1, w: x2 - x1 + 1, h: y2 - y1 + 1 });
+    }
+  }
+  return { canvas, comps };
+};
+
+/** 撤销栈里的一笔：记下被改动框的旧值与本笔自动补出来的框。 */
+interface ManualStrokeEntry {
+  imageId: string;
+  prev: Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean }>;
+  createdIds: string[];
+  touchedIds: string[];
+}
+
 interface UseMangaEditorParams {
   images: UploadedImage[];
   updateImage: (id: string, updater: (img: UploadedImage) => UploadedImage) => void;
@@ -180,7 +316,7 @@ const perfMs = (v: number) => Math.round(v * 10) / 10;
 
 /** Editor fields a caller may merge into a region. */
 type EditorFieldUpdates =
-  Partial<Pick<Region, 'editorText' | 'editorErased' | 'editorBrushUrl'>> & { editorStyle?: Region['editorStyle'] };
+  Partial<Pick<Region, 'editorText' | 'editorErased'>> & { editorStyle?: Region['editorStyle'] };
 
 /**
  * Apply editor field updates to a region.
@@ -205,7 +341,7 @@ const mergeEditorUpdates = (region: Region, updates: EditorFieldUpdates): Region
  * State engine for the in-place manga text editor (editor workflow mode).
  *
  * All editor data lives on Region fields (editorText / editorErased /
- * editorStyle / editorBrushUrl) so it survives re-renders and is captured by
+ * editorStyle / manualEraseMask) so it survives re-renders and is captured by
  * image history. This hook only owns two volatile things: the erased-base
  * cache (purely a performance cache — rebuildable at any time) and per-region
  * debounce timers.
@@ -711,9 +847,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         // 1) 解冻填入：有独立底图槽、挂着冻结译文、还没排字。
         const canUnfreeze = !alreadyHandled && !!baseUrl
           && !!r.editorFrozenText?.trim() && !r.editorText?.trim();
-        // 2) 清图层：这两层会盖住 AI 抹干净的底图，**不限次数** —— 用户之后又涂了
-        //    画笔，照样要清掉。
-        const needsLayerCleanup = !!r.editorErased || !!r.editorBrushUrl;
+        // 2) 清图层：编辑器擦除会盖住 AI 抹干净的底图，**不限次数** —— 用户之后
+        //    又擦了一次，照样要清掉。
+        const needsLayerCleanup = !!r.editorErased;
         // 3) 已有文字、但还没排到**这张**底图上 → 重排一次。
         //    刻意不看 editorComposited：贴图换成 AI 干净底图之后，旧的那张合成结果
         //    已经作废（图上文字没了），而 editorComposited 仍然是 true —— 以前正是
@@ -731,7 +867,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             ? { editorText: r.editorFrozenText, editorFrozenText: undefined, editorFrozenByErase: undefined }
             : {}),
           // 底图是 AI 擦出来的干净图，不需要再泛洪擦除。
-          ...(needsLayerCleanup ? { editorErased: false, editorBrushUrl: undefined } : {}),
+          ...(needsLayerCleanup ? { editorErased: false } : {}),
         };
 
         updateImage(img.id, current => ({
@@ -746,7 +882,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
               ...(unfreeze
                 ? { editorText: x.editorFrozenText, editorFrozenText: undefined, editorFrozenByErase: undefined }
                 : {}),
-              ...(needsLayerCleanup ? { editorErased: false, editorBrushUrl: undefined } : {}),
+              ...(needsLayerCleanup ? { editorErased: false } : {}),
             };
           }),
         }));
@@ -898,33 +1034,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     return nextById.size;
   }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded]);
 
-  /**
-   * Replace (or clear) the brush-stroke layer of a region.
-   *
-   * The recomposite runs immediately with the explicitly-built next region
-   * (no debounce): a debounced/timer-based call would read imagesRef, which
-   * lags one React commit behind updateImage — the first paint after a
-   * geometry/text change then composed the OLD region and the strokes never
-   * made it into the patch (paint, release, nothing written back).
-   */
-  const setBrushLayer = useCallback(async (imageId: string, regionId: string, brushUrl: string | null) => {
-    const target = getImage(imageId)?.regions.find(r => r.id === regionId);
-    if (!target || isAiOwned(target)) return;
-    // aiErasedBase = AI「擦除」产物就是这一格的画面：画笔层会盖住它，一律拒绝
-    // （UI 已禁用；这里再兜一道，防止老会话 / 快捷键等旁路绕进来）。
-    if (target.aiErasedBase) return;
-    const next: Region = { ...target, editorBrushUrl: brushUrl ?? undefined };
-    updateImage(imageId, img => ({
-      ...img,
-      regions: img.regions.map(r => {
-        if (r.id !== regionId) return r;
-        if (r.editorBrushUrl && r.editorBrushUrl !== brushUrl) releaseObjectURL(r.editorBrushUrl);
-        return { ...r, editorBrushUrl: brushUrl ?? undefined };
-      }),
-    }));
-    await recompositeRegion(imageId, regionId, next);
-  }, [getImage, updateImage, recompositeRegion]);
-
   /** Drop the per-region erase cache + any pending composite (region deleted). */
   const dropRegionCache = useCallback((imageId: string, regionId: string) => {
     dropErasedCache(regionId);
@@ -935,6 +1044,224 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       debounceRef.current.delete(key);
     }
   }, [dropErasedCache]);
+
+  // ── 涂抹擦除（主画布手动补涂） ──────────────────────────────────────
+  //
+  // 掩码漏掉的字任何引擎都擦不掉（FLUX 只重画掩码内的像素），所以给用户一支
+  // 直接画在图上的笔：松手即把这一笔并进受影响框的 Region.manualEraseMask，
+  // 丢缓存重擦；落在所有框之外的部分自动补一个框。
+  //
+  // 提交走一条串行队列：FLUX 一框 5.5s，并发提交会把后端堵死。
+  const strokeStackRef = useRef<ManualStrokeEntry[]>([]);
+  const strokeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const [erasePaintPending, setErasePaintPending] = useState(0);
+
+  const runManualEraseStroke = useCallback(async (stroke: ManualEraseStroke) => {
+    const img = getImage(stroke.imageId);
+    if (!img) return;
+    const imgW = stroke.canvas.width;
+    const imgH = stroke.canvas.height;
+    const { bbox } = stroke;
+
+    // 归属按**框自己的 bbox** 判定，不是擦除 ROI：合成器贴回只取框 bbox
+    // （erasedPatchRect），ROI 外扩边距里的涂抹贴不回画面，按 ROI 判定会「涂了没反应」。
+    const affected: { region: Region; box: { x1: number; y1: number; x2: number; y2: number } }[] = [];
+    for (const r of img.regions) {
+      if (r.contextOnly || isAiOwned(r) || r.aiErasedBase) continue;
+      const box = regionToPx(r, imgW, imgH);
+      if (box.x2 <= bbox.x || box.x1 >= bbox.x + bbox.w
+        || box.y2 <= bbox.y || box.y1 >= bbox.y + bbox.h) continue;
+      affected.push({ region: r, box });
+    }
+
+    const prev = new Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean }>();
+    const touched: { id: string; next: Region }[] = [];
+    for (const { region } of affected) {
+      prev.set(region.id, {
+        mask: region.manualEraseMask,
+        rev: region.manualEraseRev,
+        erased: region.editorErased,
+      });
+      const mask = await mergeManualMask(imgW, imgH, region.manualEraseMask, stroke);
+      touched.push({
+        id: region.id,
+        next: {
+          ...region,
+          editorErased: true,
+          manualEraseMask: mask,
+          manualEraseRev: (region.manualEraseRev ?? 0) + 1,
+        },
+      });
+    }
+
+    // 框外的部分自动补框（每个连通域一个）。
+    const { canvas: leftover, comps } = leftoverComponents(stroke, affected.map(a => a.box));
+    const created: Region[] = [];
+    for (const comp of comps) {
+      const px = bbox.x + comp.x;
+      const py = bbox.y + comp.y;
+      const x1 = Math.max(0, px - MANUAL_REGION_MARGIN_PX);
+      const y1 = Math.max(0, py - MANUAL_REGION_MARGIN_PX);
+      const x2 = Math.min(imgW, px + comp.w + MANUAL_REGION_MARGIN_PX);
+      const y2 = Math.min(imgH, py + comp.h + MANUAL_REGION_MARGIN_PX);
+      const mc = document.createElement('canvas');
+      mc.width = Math.max(1, comp.w);
+      mc.height = Math.max(1, comp.h);
+      const mctx = mc.getContext('2d');
+      if (!mctx) continue;
+      mctx.fillStyle = '#000';
+      mctx.fillRect(0, 0, mc.width, mc.height);
+      mctx.drawImage(leftover, comp.x, comp.y, comp.w, comp.h, 0, 0, mc.width, mc.height);
+      created.push({
+        id: crypto.randomUUID(),
+        x: (x1 / imgW) * 100,
+        y: (y1 / imgH) * 100,
+        width: ((x2 - x1) / imgW) * 100,
+        height: ((y2 - y1) / imgH) * 100,
+        type: 'rect',
+        status: 'pending',
+        source: 'manual',
+        // 框外文字按「泡外」处理（eraseKindOf 会走 free 分支）。
+        detectedClass: 'text_free',
+        editorErased: true,
+        manualEraseMask: {
+          png: canvasToPngBase64(mc),
+          rect: {
+            x: (px / imgW) * 100,
+            y: (py / imgH) * 100,
+            w: (comp.w / imgW) * 100,
+            h: (comp.h / imgH) * 100,
+          },
+        },
+        manualEraseRev: 1,
+      });
+    }
+
+    if (touched.length === 0 && created.length === 0) return;
+
+    strokeStackRef.current.push({
+      imageId: stroke.imageId,
+      prev,
+      createdIds: created.map(r => r.id),
+      touchedIds: touched.map(t => t.id),
+    });
+
+    const nextById = new Map<string, Region>(touched.map(t => [t.id, t.next] as [string, Region]));
+    updateImage(stroke.imageId, current => ({
+      ...current,
+      regions: [...current.regions.map(r => nextById.get(r.id) ?? r), ...created],
+    }));
+
+    for (const t of touched) {
+      dropErasedCache(t.id);
+      await recompositeRegion(stroke.imageId, t.id, t.next);
+    }
+    for (const r of created) {
+      dropErasedCache(r.id);
+      await recompositeRegion(stroke.imageId, r.id, r);
+    }
+  }, [getImage, updateImage, dropErasedCache, recompositeRegion]);
+
+  const runManualUndo = useCallback(async (imageId: string) => {
+    const stack = strokeStackRef.current;
+    let idx = -1;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].imageId === imageId) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    const [entry] = stack.splice(idx, 1);
+    const img = getImage(imageId);
+    if (!img) return;
+
+    const createdSet = new Set(entry.createdIds);
+    const restored = new Map<string, Region>();
+    const removed: Region[] = [];
+    for (const r of img.regions) {
+      if (createdSet.has(r.id)) { removed.push(r); continue; }
+      const p = entry.prev.get(r.id);
+      if (p) {
+        restored.set(r.id, {
+          ...r,
+          manualEraseMask: p.mask,
+          manualEraseRev: p.rev,
+          editorErased: p.erased,
+        });
+      }
+    }
+
+    updateImage(imageId, current => ({
+      ...current,
+      regions: current.regions
+        .filter(r => !createdSet.has(r.id))
+        .map(r => restored.get(r.id) ?? r),
+    }));
+
+    for (const r of removed) {
+      dropRegionCache(imageId, r.id);
+      if (r.processedImageUrl) releaseObjectURL(r.processedImageUrl);
+    }
+    for (const [id, next] of restored) {
+      dropErasedCache(id);
+      await recompositeRegion(imageId, id, next);
+    }
+  }, [getImage, updateImage, dropErasedCache, dropRegionCache, recompositeRegion]);
+
+  const runManualClear = useCallback(async (imageId: string) => {
+    const img = getImage(imageId);
+    if (!img) return;
+    const touched = img.regions.filter(r => r.manualEraseMask);
+    if (touched.length === 0) return;
+    // 清空之后撤销栈里的旧值已经没有意义了（掩码全没了），整页作废。
+    strokeStackRef.current = strokeStackRef.current.filter(e => e.imageId !== imageId);
+    const nextById = new Map<string, Region>();
+    for (const r of touched) {
+      nextById.set(r.id, {
+        ...r,
+        manualEraseMask: undefined,
+        manualEraseRev: (r.manualEraseRev ?? 0) + 1,
+      });
+    }
+    updateImage(imageId, current => ({
+      ...current,
+      regions: current.regions.map(r => nextById.get(r.id) ?? r),
+    }));
+    for (const [id, next] of nextById) {
+      dropErasedCache(id);
+      await recompositeRegion(imageId, id, next);
+    }
+  }, [getImage, updateImage, dropErasedCache, recompositeRegion]);
+
+  /** 把一笔（或撤销 / 清空）排进串行队列，返回这一趟跑完的 promise。 */
+  const enqueueManualErase = useCallback((job: () => Promise<void>): Promise<void> => {
+    setErasePaintPending(n => n + 1);
+    const run = strokeQueueRef.current
+      .then(job)
+      .catch(e => console.error('涂抹擦除失败', e))
+      .finally(() => setErasePaintPending(n => Math.max(0, n - 1)));
+    strokeQueueRef.current = run;
+    return run;
+  }, []);
+
+  const applyManualEraseStroke = useCallback(
+    (stroke: ManualEraseStroke) => enqueueManualErase(() => runManualEraseStroke(stroke)),
+    [enqueueManualErase, runManualEraseStroke]
+  );
+
+  const undoManualEraseStroke = useCallback(
+    (imageId: string) => enqueueManualErase(() => runManualUndo(imageId)),
+    [enqueueManualErase, runManualUndo]
+  );
+
+  const clearManualErase = useCallback(
+    (imageId: string) => enqueueManualErase(() => runManualClear(imageId)),
+    [enqueueManualErase, runManualClear]
+  );
+
+  /** 这一页还能撤销几笔（读 ref，调用方在 images 变化后的重渲染里取）。 */
+  const manualUndoDepthOf = useCallback(
+    (imageId: string) => strokeStackRef.current.filter(e => e.imageId === imageId).length,
+    []
+  );
 
   /**
    * Translate-target picker: every editable text region (text_bubble +
@@ -1327,10 +1654,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    *
    * "Restore the original" means EVERY background layer this box put over the
    * artwork comes back off, not just the erasure: the flood-fill erase
-   * (editorErased), the brute-force whiteout (editorWhitedOut) AND the brush
-   * layer (editorBrushUrl — 全涂白 / 涂黑 / 涂抹). Leaving the brush layer
-   * behind used to keep a white box on screen after the translation was pulled
-   * out, which defeats the point of freezing.
+   * (editorErased) and the brute-force whiteout (editorWhitedOut). Leaving
+   * either behind used to keep a white box on screen after the translation was
+   * pulled out, which defeats the point of freezing.
    */
   const freezeTranslation = useCallback(async (imageId: string, regionId: string) => {
     const img = getImage(imageId);
@@ -1340,14 +1666,12 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     // Hand the erasure back: the next erase must re-run the backend instead of
     // reusing the cached (pre-freeze) erased base.
     dropErasedCache(regionId);
-    if (region.editorBrushUrl) releaseObjectURL(region.editorBrushUrl);
     const next: Region = {
       ...region,
       editorFrozenText: region.editorText,
       editorText: undefined,
       editorErased: false,
       editorWhitedOut: false,
-      editorBrushUrl: undefined,
     };
     updateImage(imageId, current => ({
       ...current,
@@ -1438,7 +1762,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    * 清掉：
    *  - 产出：贴图、editorComposited、锚点、patch 边距、状态 → 'pending'；
    *  - 文字：editorText / editorFrozenText / customTranslation / sourceText；
-   *  - 画面：editorErased（连擦除缓存）、editorWhitedOut、editorBrushUrl；
+   *  - 画面：editorErased（连擦除缓存）、editorWhitedOut；
    *  - AI 底图与场景：aiBubbleBase / aiErasedBase / aiEraseBaseUrl / redrawIntent；
    *  - 排版样式与重试诊断（editorStyle / retryCount / errorHistory）。
    *
@@ -1476,7 +1800,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       editorWhiteoutColor: undefined,
       eraseVerdict: undefined,
       eraseBgColor: undefined,
-      editorBrushUrl: undefined,
       aiBubbleBase: undefined,
       aiErasedBase: undefined,
       aiEraseBaseUrl: undefined,
@@ -1938,44 +2261,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   }, [recompositeRegion]);
 
   /**
-   * Build the region's background patch — WITHOUT the brush layer and WITHOUT
-   * the typeset text — used as the base image under the brush painter. The
-   * painter draws its strokes on top of this base and the text above those, so
-   * its preview matches the final composite (brush = background touch-up).
-   * Returns null when there is nothing to composite (caller falls back to the
-   * plain crop). The returned Object URL is owned by the caller.
-   */
-  const buildBrushBase = useCallback(async (imageId: string, regionId: string): Promise<string | null> => {
-    const img = getImage(imageId);
-    const region = img?.regions.find(r => r.id === regionId);
-    if (!img || !region || isAiOwned(region)) return null;
-    const noBrush: Region = { ...region, editorBrushUrl: undefined };
-    if (!regionNeedsComposite(noBrush)) return null;
-    const imageEl = await buildEditorBase(img, region);
-    // allowMargin=false: the painter canvas must stay exactly crop-sized so
-    // brush coordinates map 1:1 onto the crop area of the final patch.
-    // includeText=false: the painter typesets the text itself, above the
-    // strokes — the composite reverses that (it draws the brush first).
-    const result = await compositeRegionPatch(
-      imageEl,
-      noBrush,
-      erasedCacheRef.current,
-      configRef.current.enableVerticalTextDefault,
-      configRef.current.pythonBackendUrl,
-      getContextBubbles(img),
-      false,
-      false,
-      undefined,
-      undefined,
-      buildErasePersist(imageId, !!img.appliedAsOriginal),
-      !!configRef.current.detectionTextMask,
-      configRef.current.eraseEngine,
-      configRef.current.fluxAllowCpu
-    );
-    return result?.url ?? null;
-  }, [getImage, buildErasePersist]);
-
-  /**
    * Drop every in-memory editor cache. Called when the gallery is wholesale
    * replaced (work-state import): the erased-base cache is keyed by region
    * geometry only (`regionGeomKey`), so leftovers from the previous gallery
@@ -1997,6 +2282,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     inkFetchRef.current.clear();
     aiBaseRebasedRef.current.clear();
     erasedBaseCompositedRef.current.clear();
+    // 涂抹擦除的撤销栈记的是「上一版掩码」，图库整体换掉后那些 id 可能指向别的图。
+    strokeStackRef.current = [];
     setComputedFontSizes(prev => (Object.keys(prev).length === 0 ? prev : {}));
   }, []);
 
@@ -2007,8 +2294,12 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     computedFontSizes,
     updateEditorRegion,
     updateEditorRegions,
-    setBrushLayer,
     dropRegionCache,
+    applyManualEraseStroke,
+    undoManualEraseStroke,
+    clearManualErase,
+    manualUndoDepthOf,
+    erasePaintPending,
     translateImageRegions,
     translateAllImages,
     translateSingleImage,
@@ -2027,7 +2318,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     reeraseAllImages,
     resyncEditedRegions,
     refreshEditorPatches,
-    buildBrushBase,
     clearEditorCaches,
     recompositeRegion,
   };

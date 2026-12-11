@@ -11,9 +11,8 @@ import {
   effectiveDetectionThreshold,
 } from '../types';
 import { t } from '../services/translations';
-import { loadImage, cropRegion, releaseObjectURL } from '../services/imageUtils';
-import { layoutText, drawTextLayout, TextLayout } from '../services/textLayout';
-import { getRegionEditorText, resolveAutoFontSize, editorRegionDisplay, LayerDirection } from '../services/mangaEditor';
+import { loadImage } from '../services/imageUtils';
+import { resolveAutoFontSize, editorRegionDisplay, LayerDirection } from '../services/mangaEditor';
 import { EDITOR_FONTS, SYSTEM_FONT_STACK, editorFontStack, ensureEditorFontLoaded } from '../services/fontService';
 import { isAiOwned, isReerasableRegion, editorPerfOn, DISCRETE_RECOMPOSITE_DEBOUNCE_MS } from '../hooks/useMangaEditor';
 import { DockActions, useRunGating } from './sidebar/DockActions';
@@ -28,7 +27,7 @@ import { GlossarySection } from './sidebar/GlossarySection';
  *  - No box selected → global batch operations (erase / restore / translate)
  *    plus a hint to click a box.
  *  - Box selected → that region's editable properties (text, direction,
- *    font size, erase toggle, brush touch-up) with prev/next cycling.
+ *    font size, erase toggle) with prev/next cycling.
  *
  * AI-owned regions (completed by the image-generation pipeline) are shown
  * read-only: the AI patch is final and the editor must not overwrite it.
@@ -62,8 +61,6 @@ interface EditorDockProps {
   onBatchFreeze?: (freeze: boolean) => void;
   /** 批量：重置选中的框（交回 AI 重绘；已嵌的字转成冻结译文，不丢）。 */
   onBatchReset?: () => void;
-  /** 批量画笔层：整框涂白 / 涂黑 / 清空。 */
-  onBatchBrush?: (action: 'white' | 'black' | 'clear') => void;
   /** 批量：从各自的原图吸取原文墨色，钉成手动字色。 */
   onBatchPickInkColor?: () => void;
   /** 批量吸管取色的一次性结果提示（几秒后由 App 清掉）。 */
@@ -84,8 +81,6 @@ interface EditorDockProps {
     editorErased?: boolean;
     editorStyle?: Region['editorStyle'];
   }, opts?: { debounceMs?: number }) => void;
-  buildBrushBase: (regionId: string) => Promise<string | null>;
-  onBrushChange: (regionId: string, url: string | null) => void;
   onTranslate: () => void;
   onTranslateAll: () => void;
   /** True while an auto-translate run is in flight — shows the stop button. */
@@ -173,37 +168,6 @@ export const outlinePatchOf = (mode: EditorOutlineMode): Region['editorStyle'] =
 
 const COLLAPSE_STORAGE_KEY = 'genai_patcher_editor_dock_collapsed_v1';
 
-// 画笔（画笔修补）手感跨会话记忆：尺寸与颜色都存在浏览器里，收起面板 / 换框 /
-// 重开页面后不必再调一遍 —— 这是常用参数，不该每次都回到默认值。
-const BRUSH_SIZE_STORAGE_KEY = 'genai_patcher_editor_brush_size_v1';
-const BRUSH_COLOR_STORAGE_KEY = 'genai_patcher_editor_brush_color_v1';
-const BRUSH_SIZE_MIN = 2;
-const BRUSH_SIZE_MAX = 60;
-const BRUSH_SIZE_DEFAULT = 14;
-const BRUSH_COLOR_DEFAULT = '#ffffff';
-
-/** 读取记忆的画笔大小：缺失 / 越界 / 损坏一律回落到默认值。 */
-const loadBrushSize = (): number => {
-  try {
-    const raw = localStorage.getItem(BRUSH_SIZE_STORAGE_KEY);
-    const n = raw === null ? NaN : Number(raw);
-    if (!Number.isFinite(n)) return BRUSH_SIZE_DEFAULT;
-    return Math.min(BRUSH_SIZE_MAX, Math.max(BRUSH_SIZE_MIN, Math.round(n)));
-  } catch {
-    return BRUSH_SIZE_DEFAULT;
-  }
-};
-
-/** 读取记忆的画笔颜色；不是 #rrggbb 一律回落到默认白色。 */
-const loadBrushColor = (): string => {
-  try {
-    const v = localStorage.getItem(BRUSH_COLOR_STORAGE_KEY);
-    return v && /^#[0-9a-f]{6}$/i.test(v) ? v : BRUSH_COLOR_DEFAULT;
-  } catch {
-    return BRUSH_COLOR_DEFAULT;
-  }
-};
-
 // 悬停选中框 + Shift/Ctrl + 滚轮 这两条手势没有任何可点的入口，只靠 tooltip
 // 基本不会被看见。做法：用户**第一次真用"笨办法"改了这个样式**（转角 / 定字号）
 // 时，在那一行下面冒出一条一次性提示（此时他正需要它），点 × 后跨会话记住，永不
@@ -279,317 +243,6 @@ const perfProbe = (label: string, startedAt: number) => {
     const dt = performance.now() - startedAt;
     if (dt > 30) console.log(`[editorPerf] ${label}→上屏 ${Math.round(dt)}ms`);
   });
-};
-
-// ---------------------------------------------------------------------------
-// Brush layer shortcuts (always visible — no need to expand the painter)
-// ---------------------------------------------------------------------------
-
-/**
- * Fill-white / fill-black / clear for the selected region's brush layer.
- *
- * These sit OUTSIDE the collapsible painter because they are the common case
- * (covering a box is one click; brushing is the exception) and because they
- * act on the layer data directly — no preview canvas, no (expensive) base
- * composite needed. The painter re-seeds its preview from `editorBrushUrl`
- * whenever these change it, so the two never disagree.
- */
-/**
- * 生成一张纯色小图的 Object URL —— 画笔层的「整框涂白 / 涂黑」用它。
- * 8×8 就够：合成时这个纯色层会被拉伸铺满整个裁剪，尺寸没有意义。
- *
- * 每次调用都产出**独立的** URL。不要为了省事把一份 URL 塞给多个框：某个框换掉
- * 画笔层时 setBrushLayer 会 revoke 它的旧 URL，共用的那份当场失效。
- */
-export const makeSolidBrushUrl = async (color: string): Promise<string | null> => {
-  const canvas = document.createElement('canvas');
-  canvas.width = 8;
-  canvas.height = 8;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.fillStyle = color;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  return new Promise<string | null>((resolve) => {
-    canvas.toBlob(b => resolve(b ? URL.createObjectURL(b) : null), 'image/png');
-  });
-};
-
-const BrushActions: React.FC<{
-  region: Region;
-  lang: 'zh' | 'en';
-  onBrushChange: (regionId: string, url: string | null) => void;
-  /** AI「擦除」产物优先：本框不许再用画笔修补（会盖住干净底图）。 */
-  locked?: boolean;
-}> = ({ region, lang, onBrushChange, locked }) => {
-  /** One-click whole-box white / black out. */
-  const fillWholeRegion = async (color: string) => {
-    const url = await makeSolidBrushUrl(color);
-    if (url) onBrushChange(region.id, url);
-  };
-
-  const fillBtn = 'px-1.5 py-0.5 text-[10px] font-bold border border-skin-border rounded hover:border-skin-primary hover:text-skin-primary transition-colors';
-  return (
-    <>
-      <button
-        onClick={() => fillWholeRegion('#ffffff')}
-        disabled={locked}
-        className={`${fillBtn} disabled:opacity-40 disabled:cursor-not-allowed`}
-        title={locked ? t(lang, 'editorBrushLockedByAi') : t(lang, 'editorBrushFillTip')}
-      >
-        {t(lang, 'editorBrushFillWhite')}
-      </button>
-      <button
-        onClick={() => fillWholeRegion('#000000')}
-        disabled={locked}
-        className={`${fillBtn} disabled:opacity-40 disabled:cursor-not-allowed`}
-        title={locked ? t(lang, 'editorBrushLockedByAi') : t(lang, 'editorBrushFillTip')}
-      >
-        {t(lang, 'editorBrushFillBlack')}
-      </button>
-      <button
-        onClick={() => onBrushChange(region.id, null)}
-        disabled={!region.editorBrushUrl || locked}
-        className="px-1.5 py-0.5 text-[10px] border border-skin-border rounded text-skin-muted hover:text-rose-500 hover:border-rose-400 disabled:opacity-40 disabled:hover:text-skin-muted disabled:hover:border-skin-border transition-colors"
-        title={locked ? t(lang, 'editorBrushLockedByAi') : t(lang, 'editorBrushClearTip')}
-      >
-        {t(lang, 'editorBrushClear')}
-      </button>
-    </>
-  );
-};
-
-// ---------------------------------------------------------------------------
-// Brush painter (low-frequency manual touch-up on the selected region)
-// ---------------------------------------------------------------------------
-const BrushPainter: React.FC<{
-  region: Region;
-  image: UploadedImage;
-  lang: 'zh' | 'en';
-  /** Writing direction used while the region has no explicit style yet. */
-  preferVerticalDefault: boolean;
-  buildBrushBase: (regionId: string) => Promise<string | null>;
-  onBrushChange: (regionId: string, url: string | null) => void;
-  /** 笔触尺寸 / 颜色由父级持有：一是要记忆在浏览器里，二是吸管取色在面板一级，
-   *  画笔预览还没展开时也要能改。 */
-  size: number;
-  color: string;
-  onSizeChange: (size: number) => void;
-  /** AI「擦除」产物优先：本框的干净底图不许被笔画盖住。 */
-  locked?: boolean;
-}> = ({ region, image, lang, preferVerticalDefault, buildBrushBase, onBrushChange, size, color, onSizeChange, locked }) => {
-  const displayRef = useRef<HTMLCanvasElement>(null);
-  const brushCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const baseImgRef = useRef<HTMLImageElement | null>(null);
-  const paintingRef = useRef(false);
-  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
-  const ownUrlsRef = useRef<string[]>([]);
-  /** Typeset text of the region, drawn ABOVE the strokes so the preview matches
-   *  the composited patch (which draws the brush first, the text last). */
-  const layoutRef = useRef<TextLayout | null>(null);
-  /** Last layer URL this painter exported itself. Its echo must not re-seed the
-   *  canvas — that would drop a stroke drawn in the meantime. */
-  const selfExportedRef = useRef<string | null>(null);
-
-  const [ready, setReady] = useState(false);
-
-  const geomKey = `${region.x},${region.y},${region.width},${region.height}`;
-  // Rebuild the base whenever editor content/geometry changes — but NOT on
-  // brush strokes (the base excludes the brush layer by design).
-  const baseDepsKey = `${region.id}|${geomKey}|${region.editorErased}|${region.editorText}|${JSON.stringify(region.editorStyle)}`;
-
-  const redraw = useCallback(() => {
-    const display = displayRef.current;
-    const base = baseImgRef.current;
-    const brush = brushCanvasRef.current;
-    if (!display || !base || !brush) return;
-    const ctx = display.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, display.width, display.height);
-    ctx.drawImage(base, 0, 0, display.width, display.height);
-    ctx.drawImage(brush, 0, 0, display.width, display.height);
-    // Typeset text last: the composited patch draws the brush underneath it,
-    // so the preview must too (otherwise 涂白 would look like it hides the
-    // translation while the actual patch keeps it visible).
-    const layout = layoutRef.current;
-    if (layout) {
-      ctx.save();
-      drawTextLayout(ctx, layout, display.width, display.height);
-      ctx.restore();
-    }
-  }, []);
-
-  // Load base (composite WITHOUT brush layer, or the plain crop)
-  useEffect(() => {
-    let active = true;
-    setReady(false);
-    (async () => {
-      try {
-        // buildBrushBase hands over ownership of its URL; the crop fallback
-        // is created here. Either way we own `base` and release on unmount.
-        let base = await buildBrushBase(region.id);
-        if (!base) {
-          const imgEl = await loadImage(image.previewUrl);
-          base = await cropRegion(imgEl, region);
-        }
-        ownUrlsRef.current.push(base);
-        const baseImg = await loadImage(base);
-        if (!active) return;
-        baseImgRef.current = baseImg;
-        setReady(true);
-      } catch (e) {
-        console.error('Failed to build brush base', e);
-      }
-    })();
-    return () => { active = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseDepsKey, image.previewUrl]);
-
-  // (Re)initialize the brush layer canvas at crop resolution. Also re-seeds when
-  // `editorBrushUrl` changes underneath us (the always-visible fill / clear
-  // shortcuts write the layer directly); our own exports are skipped — their
-  // pixels are already on the canvas.
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      const base = baseImgRef.current;
-      if (!base) return;
-      if (region.editorBrushUrl && region.editorBrushUrl === selfExportedRef.current) return;
-      const w = base.naturalWidth;
-      const h = base.naturalHeight;
-      const brush = document.createElement('canvas');
-      brush.width = w;
-      brush.height = h;
-      if (region.editorBrushUrl) {
-        try {
-          const bimg = await loadImage(region.editorBrushUrl);
-          brush.getContext('2d')?.drawImage(bimg, 0, 0, w, h);
-        } catch { /* stale URL — start with an empty layer */ }
-      }
-      if (!active) return;
-      brushCanvasRef.current = brush;
-      redraw();
-    })();
-    return () => { active = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [region.id, geomKey, ready, region.editorBrushUrl]);
-
-  // Keep the preview's text overlay in sync with the typeset content/style.
-  useEffect(() => {
-    const base = baseImgRef.current;
-    const text = getRegionEditorText(region);
-    layoutRef.current = base && text.trim()
-      ? layoutText(text, base.naturalWidth, base.naturalHeight, region.editorStyle, preferVerticalDefault)
-      : null;
-    redraw();
-  }, [
-    region.editorText, region.editorStyle, region.editorWhitedOut,
-    ready, preferVerticalDefault, redraw,
-  ]);
-
-  // Release locally-owned crop URLs on unmount
-  useEffect(() => {
-    const owned = ownUrlsRef.current;
-    return () => owned.forEach(releaseObjectURL);
-  }, []);
-
-  const toCropCoords = (e: React.PointerEvent): { x: number; y: number } | null => {
-    const display = displayRef.current;
-    const brush = brushCanvasRef.current;
-    if (!display || !brush) return null;
-    const rect = display.getBoundingClientRect();
-    return {
-      x: ((e.clientX - rect.left) / rect.width) * brush.width,
-      y: ((e.clientY - rect.top) / rect.height) * brush.height,
-    };
-  };
-
-  const strokeTo = (p: { x: number; y: number }) => {
-    const brush = brushCanvasRef.current;
-    const ctx = brush?.getContext('2d');
-    if (!brush || !ctx) return;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = color;
-    ctx.lineWidth = size;
-    ctx.beginPath();
-    const last = lastPointRef.current ?? p;
-    ctx.moveTo(last.x, last.y);
-    ctx.lineTo(p.x, p.y);
-    ctx.stroke();
-    lastPointRef.current = p;
-    redraw();
-  };
-
-  const exportBrushLayer = async () => {
-    const brush = brushCanvasRef.current;
-    if (!brush) return;
-    // WebP (not PNG): the canvas is re-encoded on every pointer-up, and PNG's
-    // encoder is slow enough to stall the brush. Alpha is preserved.
-    const url = await new Promise<string | null>((resolve) => {
-      brush.toBlob(b => resolve(b ? URL.createObjectURL(b) : null), 'image/webp', 0.94);
-    });
-    if (url) {
-      // Remember it: the prop change this triggers must not re-seed the canvas.
-      selfExportedRef.current = url;
-      onBrushChange(region.id, url);
-    }
-  };
-
-  const base = baseImgRef.current;
-  const aspect = base ? base.naturalHeight / base.naturalWidth : 1;
-  const displayW = 232;
-  const displayH = Math.min(320, Math.max(60, Math.round(displayW * aspect)));
-
-  return (
-    <div className="flex flex-col gap-2">
-      {/* 笔色（含吸管）已提到面板一级：收起时也能取色 / 换色。这里只留笔触大小
-          滑块 + 预览画布 —— 大小记在浏览器里，下次打开还是它。 */}
-      <div className="flex items-center gap-2">
-        <span className="text-[10px] text-skin-muted whitespace-nowrap">{t(lang, 'editor_brush_size')}</span>
-        <input
-          type="range" min={BRUSH_SIZE_MIN} max={BRUSH_SIZE_MAX} value={size}
-          onChange={(e) => onSizeChange(Number(e.target.value))}
-          className="flex-1 h-1 accent-skin-primary"
-        />
-        <span className="text-[10px] font-mono w-6 text-right">{size}</span>
-      </div>
-
-      <div className="border border-skin-border rounded overflow-hidden bg-checkerboard flex justify-center">
-        {ready ? (
-          <canvas
-            ref={displayRef}
-            width={base?.naturalWidth || 1}
-            height={base?.naturalHeight || 1}
-            style={{ width: displayW, height: displayH, touchAction: 'none', cursor: locked ? 'not-allowed' : 'crosshair' }}
-            onPointerDown={(e) => {
-              if (locked) return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              const p = toCropCoords(e);
-              if (!p) return;
-              paintingRef.current = true;
-              lastPointRef.current = null;
-              strokeTo(p);
-            }}
-            onPointerMove={(e) => {
-              if (!paintingRef.current) return;
-              const p = toCropCoords(e);
-              if (p) strokeTo(p);
-            }}
-            onPointerUp={() => {
-              if (!paintingRef.current) return;
-              paintingRef.current = false;
-              lastPointRef.current = null;
-              exportBrushLayer();
-            }}
-          />
-        ) : (
-          <div className="w-full h-24 animate-pulse bg-skin-fill" />
-        )}
-      </div>
-      <p className={`text-[9px] italic ${locked ? 'text-amber-600' : 'text-skin-muted'}`}>{t(lang, locked ? 'editorBrushLockedByAi' : 'editorBrushHint')}</p>
-    </div>
-  );
 };
 
 // ---------------------------------------------------------------------------
@@ -918,10 +571,10 @@ const EditorDock: React.FC<EditorDockProps> = ({
   image, images, config, selectedRegionId, onSelectRegion, busy, computedFontSizes,
   selectedRegionIds, onBatchSetDirection, onBatchStepFontSize, onBatchSetColor,
   onBatchSetRotation, onBatchSetOutline, onBatchSetFont, onBatchSetErased, onBatchFreeze,
-  onBatchReset, onBatchBrush, onBatchPickInkColor, batchInkNotice, onBatchReorder,
+  onBatchReset, onBatchPickInkColor, batchInkNotice, onBatchReorder,
   onTranslateRegions,
   onSelectAll,
-  onConfigChange, onUpdateRegion, buildBrushBase, onBrushChange,
+  onConfigChange, onUpdateRegion,
   onTranslate, onTranslateAll,
   translating, translatingImageIds, onStopTranslate,
   onUnfreeze, onFreeze, onFillFrozen, onFillFrozenAll, onUnfillFrozen, onUnfillFrozenAll,
@@ -933,12 +586,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem(COLLAPSE_STORAGE_KEY) === '1'; } catch { return false; }
   });
-  const [brushOpen, setBrushOpen] = useState(false);
-  /** 画笔吸管（一级按钮）的取色面板是否展开。 */
-  const [brushPickOpen, setBrushPickOpen] = useState(false);
-  /** 画笔尺寸 / 颜色：浏览器本地记忆，重开页面、换框都不再回到默认值。 */
-  const [brushSize, setBrushSize] = useState(loadBrushSize);
-  const [brushColor, setBrushColor] = useState(loadBrushColor);
   /** 原图吸管面板是否展开（选中的框一变就收起）。 */
   const [pickColorOpen, setPickColorOpen] = useState(false);
   /** 多选面板的批量字体：下载中 / 失败提示（与单框面板同一套反馈）。 */
@@ -970,14 +617,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
     try { localStorage.setItem(COLLAPSE_STORAGE_KEY, collapsed ? '1' : '0'); } catch { /* ignore */ }
   }, [collapsed]);
 
-  // 画笔手感落盘：调一次就一直记住。
-  useEffect(() => {
-    try { localStorage.setItem(BRUSH_SIZE_STORAGE_KEY, String(brushSize)); } catch { /* ignore */ }
-  }, [brushSize]);
-  useEffect(() => {
-    try { localStorage.setItem(BRUSH_COLOR_STORAGE_KEY, brushColor); } catch { /* ignore */ }
-  }, [brushColor]);
-
   // Switching scope re-arms the confirmation: 「所有图片」must be confirmed again.
   useEffect(() => { setConfirmDir(null); }, [imageScope]);
 
@@ -999,7 +638,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
   const region = idx >= 0 ? editableRegions[idx] : null;
 
   // 吸管是「这一个框」的工具：换框就收起，免得在上一个框的原图裁剪上取色。
-  useEffect(() => { setPickColorOpen(false); setBrushPickOpen(false); setBatchFontError(null); }, [selectedRegionId, image.id]);
+  useEffect(() => { setPickColorOpen(false); setBatchFontError(null); }, [selectedRegionId, image.id]);
 
   /** 旋转数字框的本地草稿：非 null 时输入框显示草稿而不是规范值，这样 "-"
    *  等中间态不会被受控组件打回（见属性面板的旋转输入框）。 */
@@ -1120,10 +759,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
     const commonFont = commonOf(r => r.editorStyle?.fontFamily ?? '');
     const commonErased = commonOf(r => !!r.editorErased);
     const commonFrozen = commonOf(r => !!r.editorFrozenText?.trim());
-    /** 能用画笔层修补的框（AI「擦除」产出的干净底图不许被笔画盖住）。 */
-    const brushTargetCount = editableSelected.filter(r => !r.aiErasedBase).length;
-    /** 选区里已经有画笔层的框数 —— 「清空」没有它就没意义。 */
-    const brushLayerCount = editableSelected.filter(r => !!r.editorBrushUrl).length;
     /** 「重置」的作用目标：已经有产物（完成 / 失败）的框，与框上 ↺ 的显示条件一致。 */
     const resettableCount = editableSelected.filter(r => r.status === 'completed' || r.status === 'failed').length;
     /** 选区里已经有译文的框数 —— 只要有一格翻过，按钮就叫「重新翻译」。 */
@@ -1404,38 +1039,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
                 className={stepBtn}
               >
                 {t(lang, 'editorUnfreeze')}
-              </button>
-            </div>
-          </div>
-
-          {/* 画笔层：整框涂白 / 涂黑 / 清空。AI「擦除」产出的干净底图会被引擎
-              拒绝（不许用笔画盖住它），所以目标是可修补的那些框。 */}
-          <div className="space-y-1">
-            <span className={groupLabel}>{t(lang, 'editorBrushSection')}</span>
-            <div className="flex items-stretch gap-1">
-              <button
-                onClick={() => onBatchBrush?.('white')}
-                disabled={!canBatchEdit || brushTargetCount === 0}
-                title={t(lang, 'editorBrushFillTip')}
-                className={stepBtn}
-              >
-                {t(lang, 'editorBrushFillWhite')}
-              </button>
-              <button
-                onClick={() => onBatchBrush?.('black')}
-                disabled={!canBatchEdit || brushTargetCount === 0}
-                title={t(lang, 'editorBrushFillTip')}
-                className={stepBtn}
-              >
-                {t(lang, 'editorBrushFillBlack')}
-              </button>
-              <button
-                onClick={() => onBatchBrush?.('clear')}
-                disabled={!canBatchEdit || brushLayerCount === 0}
-                title={t(lang, 'editorBrushClearTip')}
-                className={stepBtn}
-              >
-                {t(lang, 'editorBrushClear')}
               </button>
             </div>
           </div>
@@ -2384,94 +1987,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
           </div>
         )}
 
-        {/* Brush touch-up. 涂白 / 涂黑 / 清空 stay clickable while the section is
-            collapsed — covering a box is the common case, brushing is the
-            exception. 笔色（含吸管取色）同样常驻一级：取色不该藏进二级面板里；
-            展开后才是笔触大小 + 预览画布。 */}
-        {!aiLocked && (
-          <div className="border border-skin-border rounded-lg overflow-hidden">
-            <div className="flex items-center gap-1 px-2 py-1.5 bg-skin-fill/50">
-              <button
-                onClick={() => setBrushOpen(o => !o)}
-                className="flex items-center gap-1 text-[10px] font-bold text-skin-muted hover:text-skin-text transition-colors shrink-0"
-                title={t(lang, 'editorBrushSection')}
-              >
-                <span>{t(lang, 'editorBrushSection')}</span>
-                <svg className={`w-3 h-3 transition-transform ${brushOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
-              </button>
-              <div className="ml-auto flex items-center gap-1">
-                <BrushActions region={region} lang={lang} onBrushChange={onBrushChange} locked={!!region.aiErasedBase} />
-              </div>
-            </div>
-
-            {/* 一级的笔色行（不需要展开画笔面板）：吸管 + 常用色 + 自定义色。
-                吸管取的是本框**原图**的颜色（擦过字也能取到底色），取到就作为画笔
-                颜色，并记进浏览器。 */}
-            <div className="flex items-center gap-1.5 px-2 py-1.5 border-t border-skin-border bg-skin-fill/30">
-              <button
-                onClick={() => setBrushPickOpen(o => !o)}
-                title={t(lang, 'editorBrushPickColorTip')}
-                className={`flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold border rounded shrink-0 transition-colors ${
-                  brushPickOpen
-                    ? 'border-skin-primary text-skin-primary bg-skin-primary/10'
-                    : 'border-skin-border text-skin-muted hover:text-skin-primary hover:border-skin-primary'
-                }`}
-              >
-                <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.66 5.41l.92.92-2.69 2.69-.92-.92 2.69-2.69M17.67 3c-.26 0-.51.1-.71.29l-3.12 3.12-1.93-1.91-1.41 1.41 1.42 1.42L4.16 14.9c-.39.39-.59.9-.59 1.41V19h2.69c.53 0 1.04-.21 1.41-.59l7.78-7.78 1.42 1.41 1.41-1.41-1.91-1.91 3.12-3.12c.38-.38.38-1.02 0-1.41l-1.42-1.42C18.17 3.1 17.92 3 17.67 3z" /></svg>
-                {t(lang, 'editorBrushPickColor')}
-              </button>
-              {['#ffffff', '#000000', '#f8fafc', '#1e293b'].map(c => (
-                <button
-                  key={c}
-                  onClick={() => setBrushColor(c)}
-                  title={c}
-                  className={`w-5 h-5 rounded-full border border-skin-border shadow-sm shrink-0 ${brushColor === c ? 'ring-2 ring-skin-primary ring-offset-1' : ''}`}
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-              <input
-                type="color" value={brushColor}
-                onChange={(e) => setBrushColor(e.target.value)}
-                title={t(lang, 'editor_brush_color')}
-                className="w-5 h-5 p-0 border-0 rounded-full overflow-hidden shrink-0"
-              />
-            </div>
-
-            {brushPickOpen && (
-              <div className="p-2 border-t border-skin-border">
-                <OriginalColorPicker
-                  region={region}
-                  image={image}
-                  lang={lang}
-                  label={t(lang, 'editorBrushPickColor')}
-                  labelTip={t(lang, 'editorBrushPickColorTip')}
-                  onPick={(hex) => {
-                    setBrushColor(hex);
-                    setBrushPickOpen(false);
-                  }}
-                />
-              </div>
-            )}
-
-            {brushOpen && (
-              <div className="p-2 border-t border-skin-border">
-                <BrushPainter
-                  key={region.id}
-                  region={region}
-                  image={image}
-                  lang={lang}
-                  preferVerticalDefault={!!config.enableVerticalTextDefault}
-                  buildBrushBase={buildBrushBase}
-                  onBrushChange={onBrushChange}
-                  size={brushSize}
-                  color={brushColor}
-                  onSizeChange={setBrushSize}
-                  locked={!!region.aiErasedBase}
-                />
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Same pinned result actions as the global view — see the note there. */}

@@ -311,7 +311,12 @@ export interface Region {
   editorText?: string;        // Edited/typeset text
   editorErased?: boolean;     // Original text inside the region has been flood-fill erased
   editorStyle?: EditorTextStyle; // Typeset style overrides
-  editorBrushUrl?: string;    // Transparent brush-stroke layer Object URL (region-crop sized)
+  /** 手动涂抹的擦除掩码（「涂抹擦除」模式在主画布上涂出来的）。页锚定：rect 是
+   *  整页百分比，与 textMask 同一套对齐逻辑 —— 框被拖动后掩码仍对齐原像素。 */
+  manualEraseMask?: RegionTextMask;
+  /** 手动掩码的版本号：每涂一笔 +1，撤销回退。进擦除缓存键（见 compositeRegionPatch），
+   *  改了掩码就必须重擦，否则同几何会命中旧结果。 */
+  manualEraseRev?: number;
   editorComposited?: boolean; // processedImageUrl was produced by the editor compositor
   /** AI translation held back from the image (翻译冻结): the editor keeps the
    *  translated text here without typesetting it — used for sfx / stylized

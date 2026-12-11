@@ -123,6 +123,15 @@ interface EditorCanvasProps {
    *  与图片级覆盖（image.detectionConfidenceThreshold）合成后，低于阈值的自动检测
    *  框不渲染、不参与交互（见 types.ts → effectiveDetectionThreshold）。 */
   detectionConfidenceThreshold?: number;
+  /**
+   * 「涂抹擦除」模式（编辑器工作流）：框层让位（框仍可见但不响应鼠标），用户在
+   * 图上按住左键涂抹，松手时把这一笔的像素（白 = 要擦，整页 preview 尺寸的画布）
+   * 连同包围盒交给 onEraseStroke —— 由 useMangaEditor 并进受影响框的手动掩码后
+   * 重擦。笔刷直径 `eraseBrushSize` 是**屏幕 px**，与缩放无关。
+   */
+  eraseBrushMode?: boolean;
+  eraseBrushSize?: number;
+  onEraseStroke?: (stroke: { canvas: HTMLCanvasElement; bbox: { x: number; y: number; w: number; h: number } }) => void;
 }
 
 /**
@@ -175,6 +184,9 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
     onHardResetRegion,
     onUnfreezeRegion,
     detectionConfidenceThreshold = DETECTION_CONFIDENCE_FLOOR,
+    eraseBrushMode = false,
+    eraseBrushSize = 24,
+    onEraseStroke,
 }: EditorCanvasProps) => {
   // --- Refs ---
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -704,6 +716,142 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
   // 解除 armed 时清掉半截拖拽（Esc、切视图、换图等外部路径都会走这里）。
   useEffect(() => { if (!angleMeasureMode) setAngleDrag(null); }, [angleMeasureMode]);
 
+  // --- 涂抹擦除（主画布手动补涂） ---
+  // 笔画画在与 preview 同分辨率的离屏画布上（白 = 要擦），覆盖层只是它的红色预览。
+  // 每笔新建一张画布：提交进串行队列后可能晚几秒才跑（FLUX 5.5s/框），复用同一张
+  // 会被下一笔清掉。
+  const eraseSizeRef = useRef<{ w: number; h: number } | null>(null);
+  const eraseStrokeRef = useRef<HTMLCanvasElement | null>(null);
+  const eraseOverlayRef = useRef<HTMLCanvasElement | null>(null);
+  const eraseBBoxRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const eraseLastRef = useRef<{ x: number; y: number } | null>(null);
+  const [erasePainting, setErasePainting] = useState(false);
+
+  // 进模式时量一次底图分辨率（擦除源图就是 preview，掩码必须与它同尺寸）。
+  useEffect(() => {
+    if (!eraseBrushMode) { eraseSizeRef.current = null; return; }
+    let cancelled = false;
+    loadImage(image.previewUrl).then(el => {
+      if (!cancelled) eraseSizeRef.current = { w: el.naturalWidth, h: el.naturalHeight };
+    }).catch(e => console.error('涂抹擦除：底图尺寸读取失败', e));
+    return () => { cancelled = true; };
+  }, [eraseBrushMode, image.previewUrl]);
+
+  const eraseRedrawOverlay = useCallback(() => {
+    const overlay = eraseOverlayRef.current;
+    if (!overlay) return;
+    const stroke = eraseStrokeRef.current;
+    const octx = overlay.getContext('2d');
+    if (!octx) return;
+    if (stroke && (overlay.width !== stroke.width || overlay.height !== stroke.height)) {
+      overlay.width = stroke.width;
+      overlay.height = stroke.height;
+    }
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!stroke) return;
+    octx.drawImage(stroke, 0, 0);
+    octx.globalCompositeOperation = 'source-atop';
+    octx.fillStyle = 'rgba(255, 0, 0, 0.3)';
+    octx.fillRect(0, 0, overlay.width, overlay.height);
+    octx.globalCompositeOperation = 'source-over';
+  }, []);
+
+  /** 屏幕坐标 → 笔画画布像素；笔刷直径按屏幕 px 给，换算成画布像素半径（缩放无关）。 */
+  const erasePoint = useCallback((clientX: number, clientY: number) => {
+    const overlay = eraseOverlayRef.current;
+    const stroke = eraseStrokeRef.current;
+    if (!overlay || !stroke) return null;
+    const rect = overlay.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: ((clientX - rect.left) / rect.width) * stroke.width,
+      y: ((clientY - rect.top) / rect.height) * stroke.height,
+      r: (eraseBrushSize / 2) * (stroke.width / rect.width),
+    };
+  }, [eraseBrushSize]);
+
+  const erasePaintTo = useCallback((p: { x: number; y: number; r: number }) => {
+    const ctx = eraseStrokeRef.current?.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#fff';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = p.r * 2;
+    const last = eraseLastRef.current;
+    if (last) {
+      // 连线补上两帧之间的空隙，快速拖动不会断成一段段圆点。
+      ctx.beginPath();
+      ctx.moveTo(last.x, last.y);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+    eraseLastRef.current = { x: p.x, y: p.y };
+    const b = eraseBBoxRef.current;
+    if (b) {
+      b.x1 = Math.min(b.x1, p.x - p.r);
+      b.y1 = Math.min(b.y1, p.y - p.r);
+      b.x2 = Math.max(b.x2, p.x + p.r);
+      b.y2 = Math.max(b.y2, p.y + p.r);
+    }
+  }, []);
+
+  const handleEraseBrushMouseDown = (e: React.MouseEvent) => {
+    if (!eraseBrushMode || !onEraseStroke) return;
+    // Alt / Space 按住 = 平移画布，让位给 viewport 层的 pan（与测角同一规则）。
+    if (e.button !== 0 || e.altKey || spaceHeldRef.current) return;
+    e.preventDefault();
+    const size = eraseSizeRef.current;
+    if (!size) return;
+    const stroke = document.createElement('canvas');
+    stroke.width = size.w;
+    stroke.height = size.h;
+    eraseStrokeRef.current = stroke;
+    eraseBBoxRef.current = null;
+    eraseLastRef.current = null;
+    const p = erasePoint(e.clientX, e.clientY);
+    if (!p) return;
+    eraseBBoxRef.current = { x1: p.x - p.r, y1: p.y - p.r, x2: p.x + p.r, y2: p.y + p.r };
+    erasePaintTo(p);
+    eraseRedrawOverlay();
+    setErasePainting(true);
+  };
+
+  // 拖动 / 松手走 window 监听（指针可能甩出画布）—— 与测角、涂抹还原同一模式。
+  useEffect(() => {
+    if (!eraseBrushMode || !erasePainting) return;
+    const handleMove = (e: MouseEvent) => {
+      const p = erasePoint(e.clientX, e.clientY);
+      if (!p) return;
+      erasePaintTo(p);
+      eraseRedrawOverlay();
+    };
+    const handleUp = () => {
+      setErasePainting(false);
+      const stroke = eraseStrokeRef.current;
+      const b = eraseBBoxRef.current;
+      eraseStrokeRef.current = null;
+      eraseBBoxRef.current = null;
+      eraseLastRef.current = null;
+      eraseRedrawOverlay();
+      if (!stroke || !b || !onEraseStroke) return;
+      const x1 = Math.max(0, Math.floor(b.x1));
+      const y1 = Math.max(0, Math.floor(b.y1));
+      const x2 = Math.min(stroke.width, Math.ceil(b.x2));
+      const y2 = Math.min(stroke.height, Math.ceil(b.y2));
+      if (x2 <= x1 || y2 <= y1) return;
+      onEraseStroke({ canvas: stroke, bbox: { x: x1, y: y1, w: x2 - x1, h: y2 - y1 } });
+    };
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  }, [eraseBrushMode, erasePainting, erasePoint, erasePaintTo, eraseRedrawOverlay, onEraseStroke]);
+
   // --- Region actions ---
   const removeRegion = (regionId: string) => {
     if (disabled) return;
@@ -951,6 +1099,7 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
           onMouseDown={
             isRestoreActive ? handleRestoreContainerMouseDown
             : angleMeasureMode ? handleAngleMeasureMouseDown
+            : eraseBrushMode ? handleEraseBrushMouseDown
             : (e) => {
               // Block left-click background interaction when panning with space or alt
               if (e.button === 0 && (e.altKey || spaceHeldRef.current)) return;
@@ -962,7 +1111,7 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
             height: imgH,
             transformOrigin: '0 0',
             transform: `translate(${(vpW - imgW * zoom) / 2 + panX}px, ${(vpH - imgH * zoom) / 2 + panY}px) scale(${zoom})`,
-            cursor: isRestoreActive || angleMeasureMode ? 'crosshair' : (boxesInteractive && interaction.type === 'drawing' ? 'crosshair' : 'default'),
+            cursor: isRestoreActive || angleMeasureMode || eraseBrushMode ? 'crosshair' : (boxesInteractive && interaction.type === 'drawing' ? 'crosshair' : 'default'),
             visibility: isZoomReady ? 'visible' : 'hidden',
           }}
         >
@@ -1178,7 +1327,7 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
             // 出不出现。只看编辑器产出状态，几何 / 检测信息不算。
             const hasEditorState =
               !!region.editorText || !!region.editorFrozenText?.trim() || !!region.customTranslation?.trim()
-              || !!region.editorErased || !!region.editorWhitedOut || !!region.editorBrushUrl
+              || !!region.editorErased || !!region.editorWhitedOut || !!region.manualEraseMask
               || !!region.processedImageUrl || !!region.editorComposited
               || !!region.aiBubbleBase || !!region.aiErasedBase || !!region.aiEraseBaseUrl
               || region.redrawIntent !== undefined || region.editorStyle !== undefined
@@ -1222,9 +1371,9 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
                   transition: isManipulating ? 'none' : undefined,
                   cursor: boxesInteractive || isRestoreActive ? cursorStyle : 'default',
                   overflow: (isRestoreActive || !boxesInteractive) ? 'hidden' : 'visible',
-                  // 测角模式：框仍可见，但拖拽/缩放/选中全部让位给拖线（mousedown
-                  // 穿透到容器，由测角手势接管；提交对象在 armed 时就已锁定）。
-                  pointerEvents: angleMeasureMode ? 'none' : undefined,
+                  // 测角 / 涂抹擦除模式：框仍可见，但拖拽/缩放/选中全部让位给手势
+                  // （mousedown 穿透到容器；测角的提交对象在 armed 时就已锁定）。
+                  pointerEvents: (angleMeasureMode || eraseBrushMode) ? 'none' : undefined,
                 }}
               >
                 {/* RESTORE MODE: Overlay on selected region */}
@@ -1464,6 +1613,15 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
                 {measureLineAngle(angleDrag.ax, angleDrag.ay, angleDrag.bx, angleDrag.by, measureVertical)}°
               </text>
             </svg>
+          )}
+
+          {/* 涂抹擦除覆盖层：整页一张画布（像素 = preview 分辨率，CSS 撑满容器），
+              画的是本笔的红色预览；松手提交后清空，等重擦结果上屏。 */}
+          {eraseBrushMode && (
+            <canvas
+              ref={(c) => { eraseOverlayRef.current = c; }}
+              className="w-full h-full pointer-events-none absolute inset-0 z-50"
+            />
           )}
 
           {/* Drawing preview rectangle */}

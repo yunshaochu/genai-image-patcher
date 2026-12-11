@@ -1,4 +1,4 @@
-import { Region, RedrawIntent, effectiveIntentOf } from '../types';
+import { Region, RedrawIntent, RegionTextMask, effectiveIntentOf } from '../types';
 import { loadImage, releaseObjectURL, previewPixelSize } from './imageUtils';
 import { eraseTextInCanvasAuto, assessEraseViaBackend, EraseKind, EraseStats, EraseAssessment } from './textErase';
 import { runWithConcurrency } from './concurrencyUtils';
@@ -9,7 +9,7 @@ import { layoutText, drawTextLayout, measureLayoutBlock } from './textLayout';
  *
  * For each edited region the final patch is rebuilt from scratch:
  *   original crop  →  flood-fill erasure (optional)  →  whiteout (optional)
- *   →  typeset text  →  brush layer
+ *   →  typeset text
  *
  * Everything is derived from data stored on the Region, so any layer can be
  * toggled (e.g. undo erasure while keeping the typeset text) and the patch
@@ -23,9 +23,9 @@ import { layoutText, drawTextLayout, measureLayoutBlock } from './textLayout';
  * PNG is lossless, but its encoder dominated interactive editing: measured
  * 0.4–2.8 s per text edit (the patch canvas grows with the text-overflow
  * margin) against ~10–50 ms for WebP at this quality. Each patch is rebuilt
- * from the original pixels, so the lossy encode never compounds; WebP keeps
- * the alpha the brush layer needs. Switch back to 'image/png' for pixel-exact
- * patches — browsers that cannot encode WebP fall back to PNG on their own.
+ * from the original pixels, so the lossy encode never compounds. Switch back
+ * to 'image/png' for pixel-exact patches — browsers that cannot encode WebP
+ * fall back to PNG on their own.
  */
 const PATCH_IMAGE_TYPE = 'image/webp';
 const PATCH_IMAGE_QUALITY = 0.94;
@@ -150,7 +150,7 @@ const MAX_BUBBLE_AREA_RATIO = 16;
  */
 const MAX_PATCH_MARGIN_RATIO = 0.5;
 
-const regionToPx = (r: Region, imgW: number, imgH: number) => ({
+export const regionToPx = (r: Region, imgW: number, imgH: number) => ({
   x1: (r.x / 100) * imgW,
   y1: (r.y / 100) * imgH,
   x2: ((r.x + r.width) / 100) * imgW,
@@ -286,7 +286,7 @@ export interface ErasedRoi {
 }
 
 /** base64 PNG → ImageBitmap（文字掩码解码）。失败返回 null，调用方走无掩码路径。 */
-const maskBitmap = async (pngBase64: string): Promise<ImageBitmap | null> => {
+export const maskBitmap = async (pngBase64: string): Promise<ImageBitmap | null> => {
   try {
     const bin = atob(pngBase64);
     const bytes = new Uint8Array(bin.length);
@@ -347,43 +347,53 @@ const prepareEraseRoi = async (
   ctx.drawImage(source, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
 
   // 掩码要分清两种用途，绝不能混：
-  //  - maskPng    擦除用，只由「文字掩码精准擦除」开关决定（关着就绝不发）；
+  //  - maskPng    擦除用：CTD 掩码（只在「文字掩码精准擦除」开着时）**并上**手动
+  //               涂抹掩码（Region.manualEraseMask，不受那个开关约束 —— 关着时
+  //               手动涂的像素照样要擦）；
   //  - inkMaskPng 取色用，自动取色需要模型轮廓圈笔画，但**不参与擦除**。
-  // 内容同一份（把整页百分比坐标的掩码 PNG 裁剪/缩放到 ROI 坐标系），裁一次
-  // 按用途落到不同字段。检测上传的图可能被缩放过，所以存的是百分比；
-  // drawImage 的自动缩放正好消化掉检测图与原图的分辨率差。
+  // 内容都是「整页百分比坐标的掩码 PNG」，画进 ROI 坐标系时由 drawImage 的自动
+  // 缩放消化检测图 / 涂抹画布与原图的分辨率差。
   let maskPng: string | undefined;
   let inkMaskPng: string | undefined;
   const eraseMask = useTextMask ? region.textMask : undefined;
   const inkMask = wantInk && !useTextMask ? region.textMask : undefined;
-  const tmToCrop = eraseMask ?? inkMask;
-  if (tmToCrop && pythonBackendUrl) {
+  const manualMask = region.manualEraseMask;
+
+  /** 把若干份页锚定掩码画进同一张 ROI 尺寸画布（白=文字，叠画即并集）。 */
+  const alignMasks = async (sources: RegionTextMask[]): Promise<string | undefined> => {
+    if (!sources.length || !pythonBackendUrl) return undefined;
     try {
-      const bmp = await maskBitmap(tmToCrop.png);
-      if (bmp) {
-        const mcanvas = document.createElement('canvas');
-        mcanvas.width = roi.w;
-        mcanvas.height = roi.h;
-        const mctx = mcanvas.getContext('2d');
-        if (mctx) {
-          mctx.drawImage(
-            bmp,
-            (tmToCrop.rect.x / 100) * imgW - roi.x,
-            (tmToCrop.rect.y / 100) * imgH - roi.y,
-            Math.max(1, (tmToCrop.rect.w / 100) * imgW),
-            Math.max(1, (tmToCrop.rect.h / 100) * imgH)
-          );
-          const png = mcanvas.toDataURL('image/png').split(',')[1] || undefined;
-          if (eraseMask) maskPng = png;
-          if (inkMask) inkMaskPng = png;
-        }
+      const mcanvas = document.createElement('canvas');
+      mcanvas.width = roi.w;
+      mcanvas.height = roi.h;
+      const mctx = mcanvas.getContext('2d');
+      if (!mctx) return undefined;
+      // 黑底：后端按灰度 >127 认文字，透明底在灰度化之后同样归零，但显式铺黑
+      // 免得只有手动掩码（可能带 alpha）时整张图的取值依赖解码器的 alpha 处理。
+      mctx.fillStyle = '#000';
+      mctx.fillRect(0, 0, roi.w, roi.h);
+      for (const src of sources) {
+        const bmp = await maskBitmap(src.png);
+        if (!bmp) continue;
+        mctx.drawImage(
+          bmp,
+          (src.rect.x / 100) * imgW - roi.x,
+          (src.rect.y / 100) * imgH - roi.y,
+          Math.max(1, (src.rect.w / 100) * imgW),
+          Math.max(1, (src.rect.h / 100) * imgH)
+        );
         bmp.close();
       }
+      return mcanvas.toDataURL('image/png').split(',')[1] || undefined;
     } catch (e) {
       // 掩码对不上就算了：擦除照走洞检测，别让增强功能把主流程绊倒。
       console.warn('text mask alignment failed, erasing without it', e);
+      return undefined;
     }
-  }
+  };
+
+  maskPng = await alignMasks([eraseMask, manualMask].filter((m): m is RegionTextMask => !!m));
+  inkMaskPng = inkMask ? await alignMasks([inkMask]) : undefined;
   return { canvas, roi, maskPng, inkMaskPng };
 };
 
@@ -753,7 +763,7 @@ export const syncBubbleStatuses = (regions: readonly Region[]): Region[] | null 
 
 /** True when the region has anything for the compositor to render. */
 export const regionNeedsComposite = (region: Region): boolean =>
-  !!region.editorErased || !!region.editorWhitedOut || !!getRegionEditorText(region).trim() || !!region.editorBrushUrl;
+  !!region.editorErased || !!region.editorWhitedOut || !!getRegionEditorText(region).trim();
 
 /** 编辑器侧对外的显示态：徽标 / dock 面板据此渲染，避免各处自行拼接规则。 */
 export type EditorRegionDisplay = 'completed' | 'erased' | 'frozen' | 'pending';
@@ -844,17 +854,13 @@ export interface CompositeResult {
  * Build the composited patch for a region. Returns null when the region has
  * no editor content (caller should then restore its un-edited state).
  *
- * Layer order (bottom → top): base → erase → whiteout → brush → typeset text.
- * The brush is a background touch-up (it covers leftover artwork / original
- * text), so the translation is always drawn last and stays readable on top of
- * it — painting a box white must not swallow its typeset text.
+ * Layer order (bottom → top): base → erase → whiteout → typeset text.
  *
  * When the typeset text overflows the box, the patch canvas is enlarged by
  * the overflow amount (+ slack) instead of clipping, so the user can see the
  * overflow and adjust the font size. `allowMargin=false` forces a crop-sized
- * patch (used for the brush-painter base, whose canvas must stay crop-sized).
- * `includeText=false` produces that same background-only patch (no typeset
- * text) so the painter can draw the text itself, above its strokes.
+ * patch; `includeText=false` produces a background-only patch (no typeset
+ * text).
  *
  * `pythonBackendUrl` points at the unified Python backend; its /erase
  * endpoint (OpenCV inpaint) is preferred over the local fallback eraser.
@@ -931,7 +937,9 @@ export const compositeRegionPatch = async (
     // composited onto an AI-redrawn bubble (aiBubbleBase), and vice versa.
     // ink2 = 取色算法版本：换了取样域/聚类逻辑后，缓存和持久层里旧的错色
     // （被白描边稀释成淡粉/淡红的那些）必须全部作废，不能继续复用。
-    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}`;
+    // mm = 手动涂抹掩码的版本（Region.manualEraseRev）：每涂一笔 +1，撤销回退 ——
+    // 掩码变了必须重擦，否则同几何会拿旧结果冒充新掩码的。
+    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}|mm${region.manualEraseRev ?? 0}`;
     let entry = erasedCache.get(region.id);
     if (!entry || entry.geomKey !== key) {
       // 持久层优先：同一几何上次会话已经擦过（图库是恢复出来的，几何一模一样），
@@ -1059,7 +1067,7 @@ export const compositeRegionPatch = async (
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not get canvas context');
   ctx.drawImage(imageEl, cropX, cropY, cropW, cropH, mx, my, cropW, cropH);
-  // Paste the erased ROI on top of the base (below whiteout / brush / text).
+  // Paste the erased ROI on top of the base (below whiteout / text).
   if (erased && erased.sw > 0 && erased.sh > 0) {
     ctx.drawImage(
       erased.img,
@@ -1077,31 +1085,15 @@ export const compositeRegionPatch = async (
     ctx.fillRect(mx, my, cropW, cropH);
   }
 
-  // 2. Brush strokes (crop-aligned; scaled if the box geometry changed since
-  // painting). Drawn BEFORE the typeset text: the brush is a background
-  // touch-up — it covers leftover original artwork/text — so the translation
-  // stays readable on top of it (涂白 must not swallow the translation).
-  // aiErasedBase = AI「擦除」产物的干净底图就是这一格的画面：画笔层会盖住它，
-  // 和编辑器擦除一样一律作废（数据层已清 editorBrushUrl，这里是最后一道闸门）。
-  if (region.editorBrushUrl && !region.aiErasedBase) {
-    try {
-      const brushImg = await loadImage(region.editorBrushUrl);
-      ctx.drawImage(brushImg, mx, my, cropW, cropH);
-    } catch (e) {
-      console.warn('Failed to load brush layer for region', region.id, e);
-    }
-  }
-
-  // 3. Typeset text — last, so it always sits above the erase / whiteout /
-  // brush layers. Skipped for the background-only patch (includeText=false)
-  // that the brush painter composes on top of.
+  // 2. Typeset text — last, so it always sits above the erase / whiteout
+  // layers. Skipped for the background-only patch (includeText=false).
   if (layout && includeText) {
     ctx.save();
     ctx.translate(mx, my);
     drawTextLayout(ctx, layout, cropW, cropH);
     ctx.restore();
   }
-  onStage?.('layers(text/brush)');
+  onStage?.('layers(text)');
 
   const url = await canvasToObjectURL(canvas);
   onStage?.('encode(webp)');

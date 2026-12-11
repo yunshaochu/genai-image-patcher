@@ -3,7 +3,7 @@ import React, { useState, useRef, useEffect, useCallback, lazy, Suspense, Profil
 import { Region, ProcessingStep, AppConfig, RestoreBox, UploadedImage, RedrawIntent, ProcessingMode, ViewMode, workViewOf, clampRedrawIntent, effectiveIntentOf, effectiveDetectionThreshold, isRegionAboveThreshold } from './types';
 import Sidebar from './components/Sidebar';
 import EditorCanvas from './components/EditorCanvas';
-import EditorDock, { outlinePatchOf, makeSolidBrushUrl } from './components/EditorDock';
+import EditorDock, { outlinePatchOf } from './components/EditorDock';
 // Type-only: mixing the alias into the value import above would make the dev
 // server emit a runtime import for a name that does not exist.
 import type { EditorOutlineMode } from './components/EditorDock';
@@ -149,8 +149,12 @@ export default function App() {
       computedFontSizes,
       updateEditorRegion,
       updateEditorRegions,
-      setBrushLayer,
       dropRegionCache,
+      applyManualEraseStroke,
+      undoManualEraseStroke,
+      clearManualErase,
+      manualUndoDepthOf,
+      erasePaintPending,
       translateImageRegions,
       translateAllImages,
       translateSingleImage,
@@ -169,7 +173,6 @@ export default function App() {
       reeraseAllImages,
       resyncEditedRegions,
       refreshEditorPatches,
-      buildBrushBase,
       clearEditorCaches,
       recompositeRegion,
   } = useMangaEditor({ images, updateImage, config, setErrorMsg, onPageTerms: handlePageTerms });
@@ -258,6 +261,10 @@ export default function App() {
   const [restoreBrushMode, setRestoreBrushMode] = useState(false);
   const [restoreBrushSize, setRestoreBrushSize] = useState(8);
   const [restoreSelectedRegionId, setRestoreSelectedRegionId] = useState<string | null>(null);
+  /** 「涂抹擦除」：在主画布的图上直接涂，松手即把涂过的像素交给后端擦除
+   *  （掩码漏掉的字靠它补）。笔刷直径是屏幕 px。 */
+  const [eraseBrushMode, setEraseBrushMode] = useState(false);
+  const [eraseBrushSize, setEraseBrushSize] = useState(24);
   // Run scope + the "gallery can be cleared now" nudge. Both belong to the run
   // actions, which now live in the right-hand dock (WorkflowDock) — while the
   // gallery header they highlight is still in the left sidebar.
@@ -275,6 +282,22 @@ export default function App() {
   const isEditorMode = config.processingMode === 'editor';
   const isApiMode = config.processingMode === 'api';
   const isManualMode = config.processingMode === 'manual';
+
+  /** 涂抹擦除只在「编辑」页可用；离开这一页时自动停用（不必手动关）。 */
+  const erasePaintActive = eraseBrushMode && isEditorMode && viewMode === 'edit';
+
+  // Esc 退出涂抹模式（输入框里的 Esc 不抢 —— 与测角模式同一规则）。
+  useEffect(() => {
+    if (!eraseBrushMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      setEraseBrushMode(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [eraseBrushMode]);
 
   // ── 编辑器字体（嵌字） ────────────────────────────────────────
   // 三步：
@@ -1168,25 +1191,6 @@ export default function App() {
       for (const id of [...selectedRegionIds]) resetRegion(imageId, id);
   }, [selectedImage, selectedRegionIds, resetRegion]);
 
-  // 批量画笔层：整框涂白 / 涂黑 / 清空。逐框串行 —— setBrushLayer 自己会回收旧
-  // URL 并重合成。每个框各生成一份 blob：共用一份的话，某框换层时 revoke 会把
-  // 其它框正在用的那份一起弄坏。
-  const editorOnBatchBrush = useCallback((action: 'white' | 'black' | 'clear') => {
-      if (!selectedImage || selectedRegionIds.length === 0) return;
-      const imageId = selectedImage.id;
-      const ids = [...selectedRegionIds];
-      void (async () => {
-          for (const id of ids) {
-              if (action === 'clear') {
-                  await setBrushLayer(imageId, id, null);
-                  continue;
-              }
-              const url = await makeSolidBrushUrl(action === 'white' ? '#ffffff' : '#000000');
-              if (url) await setBrushLayer(imageId, id, url);
-          }
-      })();
-  }, [selectedImage, selectedRegionIds, setBrushLayer]);
-
   // 批量叠放次序：整组置顶 / 置底。
   const editorOnBatchReorder = useCallback((dir: 'top' | 'bottom') => {
       if (!selectedImage || selectedRegionIds.length === 0) return;
@@ -1422,6 +1426,41 @@ export default function App() {
                       >清除</button>
                     </div>
                   )}
+                 {/* 涂抹擦除：只在编辑器「编辑」页可用。涂过的像素作为手动掩码交给后端
+                     擦除 —— 自动掩码（启发式 / CTD 模型）漏掉的字靠它补。 */}
+                 {isEditorMode && viewMode === 'edit' && (
+                    <div className="flex gap-1 items-center">
+                      <button
+                        onClick={() => setEraseBrushMode(v => !v)}
+                        className={`px-2 py-1 text-[10px] font-bold rounded border ${eraseBrushMode ? 'bg-sky-500 text-white border-sky-500' : 'bg-black/60 text-sky-300 border-sky-400/50 hover:border-sky-400'}`}
+                        title={t(config.language, 'erasePaintTip')}
+                      >
+                        {t(config.language, 'erasePaintToggle')}
+                      </button>
+                      {eraseBrushMode && (
+                        <>
+                          <span className="text-[9px] text-white/70 ml-1">{t(config.language, 'erasePaintSize')}</span>
+                          <input type="range" min="6" max="80" step="1" value={eraseBrushSize}
+                            onChange={(e) => setEraseBrushSize(Number(e.target.value))}
+                            className="w-16 h-1 accent-sky-400" />
+                          <span className="text-[9px] text-white/60 w-5">{eraseBrushSize}</span>
+                          <button
+                            onClick={() => undoManualEraseStroke(selectedImage.id)}
+                            disabled={manualUndoDepthOf(selectedImage.id) === 0 || erasePaintPending > 0}
+                            className="px-2 py-1 text-[10px] font-bold bg-black/60 text-sky-300 rounded border border-sky-400/50 hover:border-sky-400 disabled:opacity-30"
+                          >{t(config.language, 'erasePaintUndo')}</button>
+                          <button
+                            onClick={() => clearManualErase(selectedImage.id)}
+                            disabled={erasePaintPending > 0}
+                            className="px-2 py-1 text-[10px] font-bold bg-rose-500/80 text-white rounded border border-rose-500 hover:bg-rose-500 disabled:opacity-30"
+                          >{t(config.language, 'erasePaintClear')}</button>
+                          {erasePaintPending > 0 && (
+                            <span className="text-[9px] text-sky-300 ml-1">{t(config.language, 'erasePaintBusy')}</span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                 )}
                  {selectedImage.isSkipped && (
                      <span className="px-3 py-1.5 rounded-full text-xs font-bold bg-zinc-500 text-white border border-zinc-500 backdrop-blur-md shadow-sm">
                         {t(config.language, 'skipped')}
@@ -1517,6 +1556,10 @@ export default function App() {
                     preferVerticalDefault={isEditorMode ? !!config.enableVerticalTextDefault : undefined}
                     // 置信度过滤：低于有效阈值的自动检测框不画、不可交互。
                     detectionConfidenceThreshold={config.detectionConfidenceThreshold}
+                    // 涂抹擦除：框层让位给涂抹手势，松手把这一笔交给引擎并进手动掩码。
+                    eraseBrushMode={erasePaintActive}
+                    eraseBrushSize={eraseBrushSize}
+                    onEraseStroke={(stroke) => applyManualEraseStroke({ ...stroke, imageId: selectedImage.id })}
                 />
                 </Profiler>
               )}
@@ -1577,7 +1620,6 @@ export default function App() {
             onBatchSetErased={editorOnBatchSetErased}
             onBatchFreeze={editorOnBatchFreeze}
             onBatchReset={editorOnBatchReset}
-            onBatchBrush={editorOnBatchBrush}
             onBatchPickInkColor={editorOnBatchPickInkColor}
             batchInkNotice={batchInkNotice}
             onBatchReorder={editorOnBatchReorder}
@@ -1587,8 +1629,6 @@ export default function App() {
             computedFontSizes={computedFontSizes}
             onConfigChange={updateConfig}
             onUpdateRegion={(regionId, updates, opts) => updateEditorRegion(selectedImage.id, regionId, updates, opts)}
-            buildBrushBase={(regionId) => buildBrushBase(selectedImage.id, regionId)}
-            onBrushChange={(regionId, url) => setBrushLayer(selectedImage.id, regionId, url)}
             onTranslate={() => translateSingleImage(selectedImage.id)}
             onTranslateAll={handleTranslateAllWithGlossary}
             translating={editorTranslating}
