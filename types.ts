@@ -728,8 +728,12 @@ export interface AppConfig {
    *  里的内容重画成周围的样子 —— 换引擎不换「擦哪儿」的定义。
    *
    *  代价：首次请求要加载模型约 3–9s（之后常驻显存）；模型约 2.6GB，
-   *  需放在 server/model/flux2-klein/，缺失时 /health 的 flux.available 为 false。 */
-  eraseEngine: 'local' | 'flux';
+   *  需放在 server/model/flux2-klein/，缺失时 /health 的 flux.available 为 false。
+   *
+   *  'hybrid' = 混合：每一格先跑一次 dry-run 判据（本地擦除预不预测得干净），平底走
+   *  本地、复杂背景走 FLUX。FLUX 那一路失败（没有 CUDA / 模型缺失 / 超时）时回落
+   *  本地，所以没有独显的机器上混合引擎照样能用。 */
+  eraseEngine: 'local' | 'flux' | 'hybrid';
 
   /** 没有 CUDA 时是否仍用 CPU 跑 FLUX（默认 false = 后端直接 503）。
    *

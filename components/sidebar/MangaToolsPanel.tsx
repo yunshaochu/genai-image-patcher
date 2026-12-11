@@ -252,14 +252,15 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                         </span>
                         <select
                             value={config.eraseEngine}
-                            onChange={(e) => onChange('eraseEngine', e.target.value as 'local' | 'flux')}
+                            onChange={(e) => onChange('eraseEngine', e.target.value as 'local' | 'flux' | 'hybrid')}
                             className="p-1 text-[10px] border border-skin-border rounded-lg bg-skin-surface text-skin-text shrink-0 focus:border-skin-primary focus:ring-1 focus:ring-skin-primary/50"
                         >
                             <option value="local">{t(lang, 'eraseEngineLocal')}</option>
+                            <option value="hybrid">{t(lang, 'eraseEngineHybrid')}</option>
                             <option value="flux">{t(lang, 'eraseEngineFlux')}</option>
                         </select>
                     </div>
-                    {config.eraseEngine === 'flux' && (
+                    {config.eraseEngine !== 'local' && (
                         <>
                             <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
                             {/* 头铁开关：默认关着时，没有 CUDA 的机器上后端直接 503 */}

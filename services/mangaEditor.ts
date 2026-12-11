@@ -1,6 +1,6 @@
 import { Region, RedrawIntent, RegionTextMask, effectiveIntentOf } from '../types';
 import { loadImage, releaseObjectURL, previewPixelSize } from './imageUtils';
-import { eraseTextInCanvasAuto, assessEraseViaBackend, EraseKind, EraseStats, EraseAssessment } from './textErase';
+import { eraseTextInCanvasAuto, assessEraseViaBackend, EraseKind, EraseEngine, EraseStats, EraseAssessment } from './textErase';
 import { runWithConcurrency } from './concurrencyUtils';
 import { layoutText, drawTextLayout, measureLayoutBlock } from './textLayout';
 
@@ -460,8 +460,8 @@ export const eraseRegionRoi = async (
      *  补一份（实测 2.4s/次，与 ROI 大小无关）。只有后台补色用它，普通擦除绝不
      *  能带 —— 否则每次擦除凭空多两秒多。见 server/app.py 的 /erase。 */
     measureOnly?: boolean;
-    /** 擦除引擎：'local'（默认）| 'flux'。见 AppConfig.eraseEngine。 */
-    engine?: 'local' | 'flux';
+    /** 擦除引擎：'local'（默认）| 'flux' | 'hybrid'。见 AppConfig.eraseEngine。 */
+    engine?: EraseEngine;
     /** 无 CUDA 时仍用 CPU 跑 FLUX。见 AppConfig.fluxAllowCpu。 */
     allowCpu?: boolean;
     /** 「整块擦除」：掩码 = 框 bbox 整格。见 AppConfig.eraseWholeBox。
@@ -472,30 +472,62 @@ export const eraseRegionRoi = async (
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
     useTextMask = false, wantInk = false, measureOnly = false,
     engine = 'local', allowCpu = false } = options;
-  // 整块擦除只给 FLUX：本地引擎整格会糊（TELEA 从框边往里抹），掩码那套在气泡里
-  // 本来就够用。见 AppConfig.eraseWholeBox。
-  const wholeBox = options.wholeBox === true && engine === 'flux';
   // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
   // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
   // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
   const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
-  const { canvas, roi, maskPng, inkMaskPng } = await prepareEraseRoi(source, region, {
+
+  // 「混合」引擎：先跑一次 dry-run 判据（只看底色泛洪，与掩码无关），复杂背景交给
+  // FLUX、平底留给本地。判不出来（后端离线 / 老后端）按平底处理。
+  let effective: 'local' | 'flux' = engine === 'flux' ? 'flux' : 'local';
+  if (engine === 'hybrid' && pythonBackendUrl) {
+    const probe = await prepareEraseRoi(source, region, {
+      imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk: false, wholeBox: false,
+    });
+    const verdict = await assessEraseViaBackend(probe.canvas, pythonBackendUrl, kind, {});
+    if (verdict?.verdict === 'complex') effective = 'flux';
+  }
+  // 整块擦除只给 FLUX：本地引擎整格会糊（TELEA 从框边往里抹），掩码那套在气泡里
+  // 本来就够用。见 AppConfig.eraseWholeBox。
+  const wholeBox = options.wholeBox === true && effective === 'flux';
+
+  const prepared = await prepareEraseRoi(source, region, {
     imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk, wholeBox,
   });
-
-  const outcome = await eraseTextInCanvasAuto(canvas, pythonBackendUrl, kind, {
+  const outcome = await eraseTextInCanvasAuto(prepared.canvas, pythonBackendUrl, kind, {
     kind,
     dilate: ERASE_DILATE,
     inpaintRadius: ERASE_INPAINT_RADIUS,
-    maskPng,
-    inkMaskPng,
+    maskPng: prepared.maskPng,
+    inkMaskPng: prepared.inkMaskPng,
     wantInk,
     measureOnly,
-    engine,
+    engine: effective,
     allowCpu,
     wholeBox,
   });
-  return { canvas, roi, stats: outcome.stats, ok: outcome.ok };
+  // 混合引擎的 FLUX 那一路失败（没有 CUDA / 模型缺失 / 超时）时回落本地擦除 ——
+  // 否则没有独显的机器上「混合」会把复杂框全部擦失败。被「中断擦除」闸门拦下的
+  // 不回落：用户明确说了别擦。
+  if (engine === 'hybrid' && effective === 'flux' && !outcome.ok && !outcome.aborted) {
+    const localPrepared = await prepareEraseRoi(source, region, {
+      imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk, wholeBox: false,
+    });
+    const localOutcome = await eraseTextInCanvasAuto(localPrepared.canvas, pythonBackendUrl, kind, {
+      kind,
+      dilate: ERASE_DILATE,
+      inpaintRadius: ERASE_INPAINT_RADIUS,
+      maskPng: localPrepared.maskPng,
+      inkMaskPng: localPrepared.inkMaskPng,
+      wantInk,
+      measureOnly,
+      engine: 'local',
+      allowCpu,
+      wholeBox: false,
+    });
+    return { canvas: localPrepared.canvas, roi: localPrepared.roi, stats: localOutcome.stats, ok: localOutcome.ok };
+  }
+  return { canvas: prepared.canvas, roi: prepared.roi, stats: outcome.stats, ok: outcome.ok };
 };
 
 /**
@@ -583,7 +615,7 @@ export const buildErasedPageCanvas = async (
     /** 「文字掩码精准擦除」开关，透传给 eraseRegionRoi（关闭 = 不用掩码）。 */
     useTextMask?: boolean;
     /** 擦除引擎，透传给 eraseRegionRoi。 */
-    engine?: 'local' | 'flux';
+    engine?: EraseEngine;
     /** 无 CUDA 时仍用 CPU 跑 FLUX，透传给 eraseRegionRoi。 */
     allowCpu?: boolean;
     /** 「整块擦除」，透传给 eraseRegionRoi。 */
@@ -944,9 +976,9 @@ export const compositeRegionPatch = async (
   /** 「文字掩码精准擦除」开关（AppConfig.detectionTextMask）：关闭时擦除不带掩码
    *  （见 eraseRegionRoi）。**照进擦除缓存键** —— 切换开关必须让已缓存的擦除结果失效。 */
   useTextMask = false,
-  /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux'。同样**照进擦除缓存键** ——
+  /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux' | 'hybrid'。同样**照进擦除缓存键** ——
    *  切引擎必须重新擦一遍，否则会拿本地擦除的旧结果冒充 FLUX 的。 */
-  eraseEngine: 'local' | 'flux' = 'local',
+  eraseEngine: EraseEngine = 'local',
   /** 无 CUDA 时仍用 CPU 跑 FLUX（AppConfig.fluxAllowCpu）。**不进缓存键** ——
    *  它只决定「没有 CUDA 的机器上放不放行」，同一台机器上设备不会因此改变。 */
   fluxAllowCpu = false,
@@ -996,7 +1028,7 @@ export const compositeRegionPatch = async (
     // （被白描边稀释成淡粉/淡红的那些）必须全部作废，不能继续复用。
     // mm = 手动涂抹掩码的版本（Region.manualEraseRev）：每涂一笔 +1，撤销回退 ——
     // 掩码变了必须重擦，否则同几何会拿旧结果冒充新掩码的。
-    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}|mm${region.manualEraseRev ?? 0}|wb${eraseEngine === 'flux' && eraseWholeBox ? 1 : 0}`;
+    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}|mm${region.manualEraseRev ?? 0}|wb${eraseEngine !== 'local' && eraseWholeBox ? 1 : 0}`;
     let entry = erasedCache.get(region.id);
     if (!entry || entry.geomKey !== key) {
       // 持久层优先：同一几何上次会话已经擦过（图库是恢复出来的，几何一模一样），

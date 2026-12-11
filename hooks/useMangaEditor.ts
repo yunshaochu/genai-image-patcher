@@ -1657,8 +1657,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         //  的文字同样擦不干净，按类别一刀切会把最常见的一类框放过去。
         //  模型的 `freeze` 不再参与 —— 实测它和人的判断偏差太大（该冻的不冻、
         //  不该冻的冻），而 dry-run 的判据与用户最终看到的擦除效果同源。
+        //
+        //  **FLUX / 混合引擎一律豁免这条本地判据**（全部类别）：FLUX 专治复杂背景，
+        //  混合会把复杂框路由给它 —— 再按「本地擦不干净」把它们冻掉，等于 FLUX 永远
+        //  碰不到它最擅长的那批框。技术性冻结照旧。
         const assessment = assessments.get(r.id);
-        const localComplex = assessment?.verdict === 'complex';
+        const freezeOnComplex = configRef.current.eraseEngine === 'local';
+        const localComplex = freezeOnComplex && assessment?.verdict === 'complex';
         if (localComplex || r.aiBubbleBase || isAiTranslated) {
           // aiBubbleBase forces the frozen landing even when the AI would
           // typeset: the translation is held back (editorFrozenText) so the

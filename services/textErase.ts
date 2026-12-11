@@ -73,11 +73,14 @@ interface EraseOptions {
    *  「文字掩码精准擦除」关着时 maskPng 不发，但自动取色仍需要模型轮廓。 */
   inkMaskPng?: string;
   /**
-   * 擦除引擎：'local'（默认，后端 flood fill + inpaint）| 'flux'（FLUX.2 klein 4B）。
+   * 擦除引擎：'local'（默认，后端 flood fill + inpaint）| 'flux'（FLUX.2 klein 4B）
+   * | 'hybrid'（混合：平底走本地、复杂背景走 FLUX）。
    * flux 慢得多（实测 5.5s/框，首次还要加载模型 3–9s），所以超时也放宽。
+   * 'hybrid' 的路由在 mangaEditor.eraseRegionRoi 里做（先跑 dry-run 判据），到
+   * 这里时已经被解析成 'local' / 'flux' 之一 —— 本文件只认后两者。
    * 见 docs/擦除模型选型调查.md。
    */
-  engine?: 'local' | 'flux';
+  engine?: EraseEngine;
   /**
    * 无 CUDA 时仍用 CPU 跑 FLUX（见 AppConfig.fluxAllowCpu）。默认 false = 后端
    * 直接 503；带上后超时从 180s 放宽到 10 分钟（CPU 实测 236s/框）。
@@ -97,6 +100,15 @@ const DEFAULT_INPAINT_RADIUS = 7;
 
 /** Region kind for the backend eraser: bubble interior vs free-standing text. */
 export type EraseKind = 'bubble' | 'free';
+
+/**
+ * 擦除引擎（AppConfig.eraseEngine）：
+ *  - 'local'  后端 flood fill 洞检测 + OpenCV inpaint，5–30ms/框
+ *  - 'flux'   FLUX.2 klein 4B，约 5.5s/框
+ *  - 'hybrid' 混合：先跑 dry-run 判据，平底走本地、复杂背景走 FLUX
+ *    （路由在 mangaEditor.eraseRegionRoi，本文件只认前两者）
+ */
+export type EraseEngine = 'local' | 'flux' | 'hybrid';
 
 /**
  * 擦除时量到的原文取色结果。

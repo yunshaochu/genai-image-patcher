@@ -328,8 +328,8 @@ export function useConfig() {
             migratedConfig.editorAutoTextColor = false;
         }
 
-        // 擦除引擎：存量配置一律回落本地（FLUX 要用户显式选，且后端未必就位）
-        if (migratedConfig.eraseEngine !== 'flux') {
+        // 擦除引擎：存量配置里只认 local / flux，其余一律回落本地
+        if (migratedConfig.eraseEngine !== 'flux' && migratedConfig.eraseEngine !== 'hybrid') {
             migratedConfig.eraseEngine = 'local';
         }
 
