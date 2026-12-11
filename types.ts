@@ -319,23 +319,24 @@ export interface Region {
    *  Field present (non-empty) = region is frozen; unfreezing moves it into
    *  editorText and typesets it. */
   editorFrozenText?: string;
-  /** Brute-force whiteout: the compositor fills the whole crop white (after
-   *  erasure, before text) — the crude "先让我看一眼译文" preview for frozen
-   *  boxes sitting on complex backgrounds the editor can't erase. Only ever
-   *  set by the batch 「临时预览译文」action, which is what makes its reverse
-   *  (「结束预览」) able to recognise its own output. */
+  /** 整格铺色（合成器在擦除之上、文字之下铺一层纯色）。冻结框批量处理的产物：
+   *  冻结框原文擦不干净时，用户选「实测底色平铺 / 全涂白 / 全涂黑」把译文直接
+   *  排在一块干净底色上 —— 不再等 AI 重绘。可以反复换色，「改回冻结」则整个
+   *  退回冻结态。只有这个功能会设它，所以「铺过色 + 有文字」就是它的全部产物。 */
   editorWhitedOut?: boolean;
-  /** 「临时预览译文」用的底色：undefined = 白（历史行为）。只在 editorWhitedOut
-   *  为 true 时生效（合成器据此填白或填黑）。 */
-  editorWhiteoutFill?: 'white' | 'black';
-  /** 预览标记：这一格的译文是**预览时从冻结区搬过来的**（true）还是它本来就已
-   *  嵌好字（false）。结束预览据此决定「搬回冻结区」还是「原样留着」，所以它必须
-   *  显式落库 —— 光看 editorWhitedOut + editorText 分不出这两种情况。
-   *  undefined = 老会话的预览产物，语义等同 true（那时只会预览冻结框）。 */
-  editorPreviewRefreeze?: boolean;
-  /** 预览前的 editorErased 值：结束预览要把它还回去（预览期间被置为 false ——
-   *  底色已经盖住整格，再泛洪擦除纯属浪费）。 */
-  editorPreviewPrevErased?: boolean;
+  /** 铺色来源：'white' / 'black' / 'measured'（后端 dry-run 量到的实测底色）。
+   *  undefined = 白（历史行为）。只在 editorWhitedOut 为 true 时生效。 */
+  editorWhiteoutFill?: 'white' | 'black' | 'measured';
+  /** 'measured' 时实际铺的颜色（'#rrggbb'，来自 dry-run 的 bg_color）。量不到
+   *  时合成器回落纯白。 */
+  editorWhiteoutColor?: string;
+  /** 翻译落库时后端 dry-run 给出的「本地擦除能不能擦干净」判据（见
+   *  services/mangaEditor.ts → assessRegionErase）。'complex' = 预计擦不干净 →
+   *  这一格冻结。判不出来（后端不在线）时没有这个字段。 */
+  eraseVerdict?: 'flat' | 'complex';
+  /** dry-run 顺手量到的底色（'#rrggbb'）—— 冻结框批量「实测底色平铺」直接用它，
+   *  不必为了一个颜色再跑一次擦除。 */
+  eraseBgColor?: string;
   /** 本框的冻结是「擦除成功后自动冻结」这个功能干的（AppConfig.freezeErasedBoxes）。
    *  关掉那个开关时据此还原成「编辑器擦除」：把译文填回去、按擦除结果重新排版。
    *  手动冻结 / AI 冻结都不打这个标记，所以不会被误还原。 */
@@ -694,22 +695,6 @@ export interface AppConfig {
    *
    *  判定只看检测类别，不做几何推断（手画框没有 detectedClass，按「气泡外」处理）。 */
   eraseOnlyInsideBubble: boolean;
-
-  /** 「临时预览译文」的底色 —— 'white'（默认，历史行为）/ 'black'。
-   *
-   *  黑底是给深色画面准备的：压在夜色、烟雾、黑底气泡上的译文，白底会糊成一块
-   *  很刺眼的膏药。只影响预览这一层的填充色（合成器里的 editorWhitedOut 分支），
-   *  文字颜色会按底色自动翻（黑底上用白字），预览结束整格还原。 */
-  editorPreviewFillColor: 'white' | 'black';
-
-  /** 「临时预览译文」是否**只**预览被冻结的框 —— 默认 true（历史行为）。
-   *
-   *  打开：只处理挂着冻结译文的框（它们本来就不在画面上，预览完再搬回冻结区）。
-   *  关闭：连**已经嵌好字**的框一起卷进预览 —— 整页统一涂成预览底色、所有译文都
-   *  排上去，用来一次看完整页效果。结束预览时这些框原样留着（不会被误冻结），
-   *  所以每格必须记下「预览前是否已擦除」（见 Region.editorPreviewRefreeze /
-   *  editorPreviewPrevErased）。 */
-  editorPreviewOnlyFrozen: boolean;
 
   /** 「擦除成功后自动冻结」—— 默认关。
    *

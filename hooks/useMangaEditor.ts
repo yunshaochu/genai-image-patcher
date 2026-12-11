@@ -6,6 +6,7 @@ import { PageTerm } from '../services/glossaryBook';
 import {
   compositeRegionPatch,
   measureRegionInk,
+  assessRegionErase,
   regionNeedsComposite,
   findCoveringCompletedBubble,
   findContainedTextRegions,
@@ -1062,7 +1063,27 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       }
       // 预擦除期间被停掉：别再往下做标注图（两张整页编码不便宜）。
       if (signal.aborted) return;
+
+      // 复杂度判据（后端 `/erase?dry_run=1`，只跑底色泛洪 + 洞检测，不 inpaint）：
+      // 与翻译调用**并行**跑 —— 它只读 ROI 像素、不碰标注图，两边互不影响。
+      // runWithConcurrency 永不 reject，判不出来（后端离线 / 老后端不认 dry_run）
+      // 的框就只是不在结果里，调用方按「判不出来 → 照常擦除嵌字」处理。
+      const assessPromise = runWithConcurrency(targets, 4, async (r: Region) => ({
+        id: r.id,
+        result: await assessRegionErase(imageEl, r, {
+          imgW: imageEl.naturalWidth,
+          imgH: imageEl.naturalHeight,
+          contextBubbles: getContextBubbles(img),
+          pythonBackendUrl: configRef.current.pythonBackendUrl,
+          useTextMask: !!configRef.current.detectionTextMask,
+        }),
+      }), signal);
+
       const { results, terms } = await translateEditorRegions(imageEl, targets, configRef.current, signal, erasedPage);
+      const assessments = new Map<string, { verdict: 'flat' | 'complex'; bgColor?: string }>();
+      for (const a of await assessPromise) {
+        if (a.result) assessments.set(a.id, a.result);
+      }
 
       // Compute post-update region objects up-front (updaters must stay pure,
       // and recomposite needs them explicitly — the store commit lags behind
@@ -1118,7 +1139,18 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         // AI「翻译」意图已经把这格的中文画进图了：译文一律 held back（冻结），
         // 绝不重新排版 —— 否则会和图上的 AI 文字重叠。
         const isAiTranslated = intentOf(r) === 'translate' && r.status === 'completed' && !r.editorComposited;
-        if (res.freeze || r.aiBubbleBase || isAiTranslated) {
+        // 冻结判定（默认策略 = 「本地擦不干净就冻结」，**不分气泡内外**）：
+        //  - 技术性必须冻结：AI 已经把中文画进图里（isAiTranslated）/ 底图是 AI
+        //    重绘的气泡（aiBubbleBase）—— 再排一遍字会重影；
+        //  - 其余只看**本地判据**：dry-run 判成 complex（本地擦除预计擦不干净）→
+        //    冻结；判成 flat / 判不出来（后端离线）→ 照常擦除嵌字。
+        //  刻意**不**给 text_bubble 开豁免：艺术气泡（渐变 / 网点 / 纹理泡底）里
+        //  的文字同样擦不干净，按类别一刀切会把最常见的一类框放过去。
+        //  模型的 `freeze` 不再参与 —— 实测它和人的判断偏差太大（该冻的不冻、
+        //  不该冻的冻），而 dry-run 的判据与用户最终看到的擦除效果同源。
+        const assessment = assessments.get(r.id);
+        const localComplex = assessment?.verdict === 'complex';
+        if (localComplex || r.aiBubbleBase || isAiTranslated) {
           // aiBubbleBase forces the frozen landing even when the AI would
           // typeset: the translation is held back (editorFrozenText) so the
           // AI-redrawn bubble stays untouched until the user reveals the
@@ -1132,11 +1164,15 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             // 重绘标记：模型给这一格指了场景（艺术字→translate / 普通字体→erase），
             // 之后重绘管线按它分流。
             // 两个前提：① 只在真的给了标记时才写 —— 没给就保持该框原有的值，绝不清空
-            // （开关关掉之后，用户以前标好的场景不该被一次翻译抹掉）；② 只给「模型这次
-            // 自己判定要冻结」的框写 —— aiBubbleBase / isAiTranslated 的框是**已经画过**
-            // 的 AI 重绘产物，它们的场景是既成事实，按这次的翻译重新推导会把编辑器的
-            // 显示态（已冻结 / 已擦除 / 已完成）带偏。
-            ...(res.freeze && res.intent ? { redrawIntent: res.intent } : {}),
+            // （开关关掉之后，用户以前标好的场景不该被一次翻译抹掉）；② 只给「这次
+            // 真的被本地判据冻结」的框写 —— aiBubbleBase / isAiTranslated 的框是
+            // **已经画过**的 AI 重绘产物，它们的场景是既成事实，按这次的翻译重新推导
+            // 会把编辑器的显示态（已冻结 / 已擦除 / 已完成）带偏。
+            ...(localComplex && res.intent ? { redrawIntent: res.intent } : {}),
+            // 判据与实测底色一起落库：冻结框批量「实测底色平铺」直接用底色，不必
+            // 为了一个颜色再跑一次擦除；面板上也能显示「为什么冻结」。
+            eraseVerdict: assessment?.verdict,
+            eraseBgColor: assessment?.bgColor,
             // Freeze = pull the translation OUT of the image: drop any
             // previously typeset text / erasure / whiteout so the original
             // artwork is restored untouched.
@@ -1152,6 +1188,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             editorText: res.zh,
             customTranslation: res.zh,
             editorFrozenText: undefined,
+            eraseVerdict: assessment?.verdict,
+            eraseBgColor: assessment?.bgColor,
             // aiBubbleBase / aiErasedBase：底图已经是 AI 重绘出来的干净图
             // （泡底 / 本框擦除产物），直接把译文排上去，不再泛洪擦除。
             editorErased: r.aiBubbleBase || r.aiErasedBase ? false : true,
@@ -1431,8 +1469,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       editorErased: false,
       editorWhitedOut: false,
       editorWhiteoutFill: undefined,
-      editorPreviewRefreeze: undefined,
-      editorPreviewPrevErased: undefined,
+      editorWhiteoutColor: undefined,
+      eraseVerdict: undefined,
+      eraseBgColor: undefined,
       editorBrushUrl: undefined,
       aiBubbleBase: undefined,
       aiErasedBase: undefined,
@@ -1449,55 +1488,76 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   }, [getImage, updateImage, dropRegionCache, isImageLocked]);
 
   /**
-   * 「临时预览译文」：给框铺一层底色（白 / 黑，见高级设置）再把译文排上去，只为
-   * 先看一眼译文。泛洪擦除啃不动的复杂背景就靠这层底色。
+   * 冻结框批量处理：整格铺一层底色再排上译文，不再等 AI 重绘。
    *
-   * 目标集由 `editorPreviewOnlyFrozen` 决定：
-   *  - 打开（默认）：只处理挂着冻结译文的框 —— 气泡内的复杂文字同样会被 AI 标记
-   *    为冻结，所以这里**不限定 text_free**，包括用户在面板上手动冻结的框；
-   *  - 关闭：连已经嵌好字的框一起卷进来，整页统一成预览底色，一次看完整体效果。
+   * 三种底色（`mode`）：
+   *  - 'measured'：后端 dry-run 量到的实测底色（Region.eraseBgColor）。比纯白膏药
+   *    自然得多，冻结框首选；量不到时合成器回落纯白。
+   *  - 'white' / 'black'：整格涂白 / 涂黑，最粗暴但最确定。
    *
-   * 反向就是 `refreezeInImage`（「结束预览」）。两者互为精确逆操作，所以不需要
-   * 撤销栈 —— 但「文字是从冻结区搬来的」与「本来就在画面上」必须分开记，否则
-   * 结束预览会把正常嵌好的框误冻结（见 Region.editorPreviewRefreeze）。
+   * **可重复执行**：目标集 = 冻结框 ∪ 本功能已经铺过色的框。所以涂黑之后不满意，
+   * 直接再点「全涂白」/「实测底色平铺」就会换色（文字不动）；要整个退回冻结用
+   * `unfillFrozenInImage`。
+   *
+   * 不碰的框：已经正常嵌好字的（它们有自己的擦除结果，铺底色是另一回事）、
+   * aiErasedBase（底图已经是 AI 抹干净的图，盖底色反而把它盖掉 —— 那类框逐框
+   * 「解冻填入」直接排字更合适）、AI 独占框。
    */
-  const whitenInImage = useCallback(async (imageId: string) => {
+  const fillFrozenInImage = useCallback(async (
+    imageId: string,
+    mode: 'measured' | 'white' | 'black'
+  ) => {
     const img = getImage(imageId);
     if (!img) return;
-    const onlyFrozen = configRef.current.editorPreviewOnlyFrozen !== false;
-    const fill = configRef.current.editorPreviewFillColor === 'black' ? 'black' : 'white';
-    const targets = img.regions.filter(r => {
-      if (r.contextOnly || isAiOwned(r)) return false;
-      // aiErasedBase 是 AI「擦除」的产物：底图已经是干净图，涂白反而盖掉它 ——
-      // 跳过（这类框用逐框「解冻填入」直接排字更合适）。
-      if (r.aiErasedBase) return false;
-      if (r.editorFrozenText?.trim()) return true;
-      // 「不只预览冻结的」：已经有译文的框一起预览（它本来就排着字，这里只是把
-      // 底色统一成预览样式）。没有文字的框不碰 —— 铺一块空白膏药没有意义。
-      return !onlyFrozen && !!r.editorText?.trim();
-    });
+    const targets = img.regions.filter(r =>
+      !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase &&
+      (!!r.editorFrozenText?.trim() || (!!r.editorWhitedOut && !!r.editorText?.trim()))
+    );
     if (targets.length === 0) return;
 
-    const nextList = targets.map(r => {
-      const fromFrozen = !!r.editorFrozenText?.trim();
-      // 已经处在预览里的框（改底色后重按一次预览，或「含已嵌字框」模式下再按一次）
-      // 必须沿用第一次留下的标记：这时它已经有 editorText、看不出文字本来是从冻结区
-      // 搬来的，重算会把「结束预览要搬回去」误判成「本来就已嵌字」。
-      const alreadyPreviewed = !!r.editorWhitedOut;
-      return {
-        ...r,
-        editorText: fromFrozen ? r.editorFrozenText : r.editorText,
-        editorFrozenText: fromFrozen ? undefined : r.editorFrozenText,
-        editorWhitedOut: true,
-        // 底色每次都按当前设置写 —— 「改成涂黑再预览一次」走的正是这条路。
-        editorWhiteoutFill: fill,
-        // 底色已经盖住整格；擦除只会在不透明的底色下面白跑一次昂贵的泛洪。
-        editorErased: false,
-        // 结束预览要还原的两件事：文字从哪来的、预览前擦没擦过。
-        editorPreviewRefreeze: alreadyPreviewed ? r.editorPreviewRefreeze : fromFrozen,
-        editorPreviewPrevErased: alreadyPreviewed ? r.editorPreviewPrevErased : !!r.editorErased,
-      };
-    });
+    // 「实测底色」缺值时现量一次 —— 翻译阶段没跑过判据的框（老会话、后端离线时冻结
+    // 的、几何拖动过的）本来就没有 eraseBgColor，直接用会变成涂白，那正是这个按钮
+    // 要避免的事。后端不在线时量不出来，仍回落纯白。
+    const measuredColors = new Map<string, string>();
+    const backendUrl = configRef.current.pythonBackendUrl;
+    if (mode === 'measured' && backendUrl) {
+      const missing = targets.filter(r => !r.eraseBgColor);
+      if (missing.length > 0) {
+        try {
+          const imageEl = await loadImage(img.previewUrl);
+          const measured = await runWithConcurrency(missing, 4, async (r: Region) => ({
+            id: r.id,
+            result: await assessRegionErase(imageEl, r, {
+              imgW: imageEl.naturalWidth,
+              imgH: imageEl.naturalHeight,
+              contextBubbles: getContextBubbles(img),
+              pythonBackendUrl: backendUrl,
+              useTextMask: !!configRef.current.detectionTextMask,
+            }),
+          }), new AbortController().signal);
+          for (const m of measured) {
+            if (m.result?.bgColor) measuredColors.set(m.id, m.result.bgColor);
+          }
+        } catch (e) {
+          console.warn('[冻结框] 实测底色量取失败，回落纯白', e);
+        }
+      }
+    }
+
+    const nextList = targets.map(r => ({
+      ...r,
+      // 冻结框把译文搬上来；已经铺过色的框保持原文（只是换底色）。
+      editorText: r.editorText?.trim() ? r.editorText : r.editorFrozenText,
+      editorFrozenText: undefined,
+      editorFrozenByErase: undefined,
+      editorWhitedOut: true,
+      editorWhiteoutFill: mode,
+      editorWhiteoutColor: mode === 'measured'
+        ? (r.eraseBgColor ?? measuredColors.get(r.id))
+        : undefined,
+      // 底色已经盖住整格；擦除只会在不透明的底色下面白跑一次昂贵的泛洪。
+      editorErased: false,
+    }));
     const byId = new Map<string, Region>(nextList.map(t => [t.id, t]));
     updateImage(imageId, current => ({
       ...current,
@@ -1508,103 +1568,91 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     }
   }, [getImage, recompositeRegion, updateImage]);
 
-  /** 临时预览译文 on the current image. */
-  const previewFrozenText = useCallback(async (imageId: string) => {
+  /** 冻结框批量处理 on the current image. */
+  const fillFrozenImage = useCallback(async (imageId: string, mode: 'measured' | 'white' | 'black') => {
     if (busy) return;
     setBusy(true);
     try {
-      await whitenInImage(imageId);
+      await fillFrozenInImage(imageId, mode);
     } finally {
       setBusy(false);
     }
-  }, [busy, whitenInImage]);
+  }, [busy, fillFrozenInImage]);
 
-  /** Batch variant: the same 临时预览 over every loaded image. */
-  const previewFrozenTextAllImages = useCallback(async () => {
+  /** Batch variant: the same 冻结框批量处理 over every loaded image. */
+  const fillFrozenAllImages = useCallback(async (mode: 'measured' | 'white' | 'black') => {
     if (busy) return;
     setBusy(true);
     try {
       for (const img of imagesRef.current) {
         if (img.isSkipped) continue;
-        await whitenInImage(img.id);
+        await fillFrozenInImage(img.id, mode);
       }
     } finally {
       setBusy(false);
     }
-  }, [busy, whitenInImage]);
+  }, [busy, fillFrozenInImage]);
 
   /**
-   * Reverse of the preview: take the boxes 「临时预览译文」recoloured back to
-   * their pre-preview state — the fill and the typeset text are removed (the
-   * original artwork comes back).
+   * 「改回冻结」：把本功能铺过色的框整个退回冻结态 —— 译文搬回 editorFrozenText，
+   * 底色与排字全部撤掉、原图复原，状态回到 pending（AI 重绘管线可以重新接手）。
    *
-   * Recognition is state-based, not remembered: editorWhitedOut is only ever set
-   * by the preview, so "filled + has text" is exactly its output. 这里也**不
-   * 限定 text_free** —— 识别靠的是 editorWhitedOut，与检测类别无关。
-   *
-   * 两种框要分开处理（见 Region.editorPreviewRefreeze）：
-   *  - 预览时把冻结译文献上的（含老会话的预览产物，字段缺失 = true）→ 译文搬回
-   *    editorFrozenText，重新挂起等待 AI 重绘；
-   *  - 本来就已嵌好字的（「不只预览冻结的」才会被卷进来）→ 文字原样留着，只把
-   *    底色与擦除状态还原，绝不能被误冻结。
+   * 识别是状态式的：editorWhitedOut 只有本功能会设（临时预览已移除），所以
+   * 「铺过色 + 有文字」正好就是它的产物 —— 不需要额外记账，也绝不会误伤正常
+   * 嵌好字的框（那些 editorWhitedOut 是 false）。
    */
-  const refreezeInImage = useCallback(async (imageId: string) => {
+  const unfillFrozenInImage = useCallback(async (imageId: string) => {
     const img = getImage(imageId);
     if (!img) return;
     const targets = img.regions.filter(r =>
-      !r.contextOnly && !isAiOwned(r) &&
+      !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase &&
       !!r.editorWhitedOut && !!r.editorText?.trim()
     );
     if (targets.length === 0) return;
 
-    const nextList = targets.map(r => {
-      const refreeze = r.editorPreviewRefreeze !== false;
-      return {
-        ...r,
-        ...(refreeze ? { editorFrozenText: r.editorText, editorText: undefined } : {}),
-        editorWhitedOut: false,
-        editorWhiteoutFill: undefined,
-        // 还原预览前的擦除状态（老会话没有这个字段 → false，与旧行为一致）。
-        editorErased: refreeze ? false : !!r.editorPreviewPrevErased,
-        editorPreviewRefreeze: undefined,
-        editorPreviewPrevErased: undefined,
-      };
-    });
+    const nextList = targets.map(r => ({
+      ...r,
+      editorFrozenText: r.editorText,
+      editorText: undefined,
+      editorWhitedOut: false,
+      editorWhiteoutFill: undefined,
+      editorWhiteoutColor: undefined,
+    }));
     const byId = new Map<string, Region>(nextList.map(t => [t.id, t]));
     updateImage(imageId, current => ({
       ...current,
       regions: current.regions.map(r => byId.get(r.id) ?? r),
     }));
-    // Nothing left to render → each recomposite tears its patch back down.
+    // 没什么可渲染的了 → 每次合成把贴图拆掉，回到原图。
     for (const nr of nextList) {
       await recompositeRegion(imageId, nr.id, nr);
     }
   }, [getImage, recompositeRegion, updateImage]);
 
-  /** 结束预览 on the current image. */
-  const endPreview = useCallback(async (imageId: string) => {
+  /** 改回冻结 on the current image. */
+  const unfillFrozenImage = useCallback(async (imageId: string) => {
     if (busy) return;
     setBusy(true);
     try {
-      await refreezeInImage(imageId);
+      await unfillFrozenInImage(imageId);
     } finally {
       setBusy(false);
     }
-  }, [busy, refreezeInImage]);
+  }, [busy, unfillFrozenInImage]);
 
-  /** Batch variant: the same 结束预览 over every loaded image. */
-  const endPreviewAllImages = useCallback(async () => {
+  /** Batch variant: the same 改回冻结 over every loaded image. */
+  const unfillFrozenAllImages = useCallback(async () => {
     if (busy) return;
     setBusy(true);
     try {
       for (const img of imagesRef.current) {
         if (img.isSkipped) continue;
-        await refreezeInImage(img.id);
+        await unfillFrozenInImage(img.id);
       }
     } finally {
       setBusy(false);
     }
-  }, [busy, refreezeInImage]);
+  }, [busy, unfillFrozenInImage]);
 
   /**
    * 「擦除成功后自动冻结」的开关落地（AppConfig.freezeErasedBoxes）。
@@ -1965,10 +2013,10 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     resetRegion,
     hardResetRegion,
     syncEraseFreeze,
-    previewFrozenText,
-    previewFrozenTextAllImages,
-    endPreview,
-    endPreviewAllImages,
+    fillFrozenImage,
+    fillFrozenAllImages,
+    unfillFrozenImage,
+    unfillFrozenAllImages,
     reeraseImage,
     reeraseAllImages,
     resyncEditedRegions,

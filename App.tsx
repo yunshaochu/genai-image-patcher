@@ -161,10 +161,10 @@ export default function App() {
       resetRegion,
       hardResetRegion,
       syncEraseFreeze,
-      previewFrozenText,
-      previewFrozenTextAllImages,
-      endPreview,
-      endPreviewAllImages,
+      fillFrozenImage,
+      fillFrozenAllImages,
+      unfillFrozenImage,
+      unfillFrozenAllImages,
       reeraseImage,
       reeraseAllImages,
       resyncEditedRegions,
@@ -1597,10 +1597,10 @@ export default function App() {
             onSyncEraseFreeze={editorOnSyncEraseFreeze}
             onUnfreeze={(regionId) => unfreezeTranslation(selectedImage.id, regionId)}
             onFreeze={(regionId) => freezeTranslation(selectedImage.id, regionId)}
-            onPreviewFrozenText={() => previewFrozenText(selectedImage.id)}
-            onPreviewFrozenTextAll={previewFrozenTextAllImages}
-            onEndPreview={() => endPreview(selectedImage.id)}
-            onEndPreviewAll={endPreviewAllImages}
+            onFillFrozen={(mode) => fillFrozenImage(selectedImage.id, mode)}
+            onFillFrozenAll={fillFrozenAllImages}
+            onUnfillFrozen={() => unfillFrozenImage(selectedImage.id)}
+            onUnfillFrozenAll={unfillFrozenAllImages}
             onReerase={() => reeraseImage(selectedImage.id)}
             onReeraseAll={reeraseAllImages}
             onDownload={handleDownload}

@@ -98,14 +98,14 @@ interface EditorDockProps {
   onStopTranslate: () => void;
   onUnfreeze: (regionId: string) => void;
   onFreeze: (regionId: string) => void;
-  /** 临时预览：把被 AI 冻结的框涂白 + 排上译文（只为先看一眼）。 */
-  onPreviewFrozenText: () => void;
-  /** Scope「所有图片」variant: same preview over every loaded image. */
-  onPreviewFrozenTextAll: () => void;
-  /** 结束预览：把预览时涂白的框还原（撤白底 + 撤文字，译文重新挂起）。 */
-  onEndPreview: () => void;
-  /** Scope「所有图片」variant of 结束预览. */
-  onEndPreviewAll: () => void;
+  /** 冻结框批量处理：整格铺色（实测底色 / 白 / 黑）后把译文排上去，可重复执行换色。 */
+  onFillFrozen: (mode: 'measured' | 'white' | 'black') => void;
+  /** Scope「所有图片」variant of 冻结框批量处理. */
+  onFillFrozenAll: (mode: 'measured' | 'white' | 'black') => void;
+  /** 改回冻结：把铺过色的框整个退回冻结态（撤底色与文字，原图复原）。 */
+  onUnfillFrozen: () => void;
+  /** Scope「所有图片」variant of 改回冻结. */
+  onUnfillFrozenAll: () => void;
   /** 重新擦除：把本图所有「编辑器擦除」过的框重跑一遍 erase（算法更新后刷新旧结果）。 */
   onReerase: () => void;
   /** 「擦除成功后冻结」开关切换：把 作用范围 内已有的擦除结果对齐到新模式
@@ -924,8 +924,8 @@ const EditorDock: React.FC<EditorDockProps> = ({
   onConfigChange, onUpdateRegion, buildBrushBase, onBrushChange,
   onTranslate, onTranslateAll,
   translating, translatingImageIds, onStopTranslate,
-  onUnfreeze, onFreeze, onPreviewFrozenText, onPreviewFrozenTextAll,
-  onEndPreview, onEndPreviewAll, onReerase, onReeraseAll, onSyncEraseFreeze,
+  onUnfreeze, onFreeze, onFillFrozen, onFillFrozenAll, onUnfillFrozen, onUnfillFrozenAll,
+  onReerase, onReeraseAll, onSyncEraseFreeze,
   onDownload, onApplyAsOriginal, onReorderRegion,
   angleMeasureArmed = false, onToggleAngleMeasure, onOpenHelp, glossary,
 }) => {
@@ -945,17 +945,15 @@ const EditorDock: React.FC<EditorDockProps> = ({
   const [batchFontLoading, setBatchFontLoading] = useState(false);
   const [batchFontError, setBatchFontError] = useState<string | null>(null);
   /** Batch scope of the no-selection actions: the current image only, or every
-   *  loaded image (translate / 临时预览 both respect it). */
+   *  loaded image (translate / 冻结框批量处理 both respect it). */
   const [imageScope, setImageScope] = useState<'current' | 'all'>('current');
-  /** Two-click arm for the 临时预览 / 重新擦除 group when 作用范围 is 「所有图片」
-   *  — same guard as the gallery's 清空 button, since a mis-click there rewrites
-   *  every page at once. Holds which of those buttons is armed (each carries its
-   *  own label). */
-  const [confirmDir, setConfirmDir] = useState<null | 'preview' | 'end' | 'reerase'>(null);
+  /** Two-click arm for the 冻结框批量处理 / 重新擦除 group when 作用范围 is
+   *  「所有图片」 — same guard as the gallery's 清空 button, since a mis-click
+   *  there rewrites every page at once. Holds which of those buttons is armed
+   *  (each carries its own label). */
+  const [confirmDir, setConfirmDir] = useState<null | 'measured' | 'white' | 'black' | 'unfill' | 'reerase'>(null);
   /** 「擦除」组里的高级设置是否展开 —— 默认折叠，平时看不见（`只擦除气泡内的文字`）。 */
   const [eraseAdvOpen, setEraseAdvOpen] = useState(false);
-  /** 「临时预览译文」组里的高级设置是否展开（底色 / 只预览冻结的框），同样默认折叠。 */
-  const [previewAdvOpen, setPreviewAdvOpen] = useState(false);
   /** 滚轮微调手势的一次性提示是否已被关掉（跨会话记住，两条手势各自独立）。 */
   const [rotationHintDismissed, setRotationHintDismissed] = useState(() => loadHintDismissed(ROTATION_HINT_STORAGE_KEY));
   const [fontSizeHintDismissed, setFontSizeHintDismissed] = useState(() => loadHintDismissed(FONT_SIZE_HINT_STORAGE_KEY));
@@ -1509,26 +1507,24 @@ const EditorDock: React.FC<EditorDockProps> = ({
     // Editable but untranslatable → everything is already translated/frozen.
     const editableCount = image.regions.filter(r => !r.contextOnly && !isAiOwned(r)).length;
     const allTranslated = editableCount > 0 && translateTargetCount === 0;
-    // 临时预览 group scope: the current image, or every loaded image when 作用
-    // 范围 is 「所有图片」. Counts cover the SAME set the button will rewrite, so
-    // the (n) badge never lies.
+    // 冻结框批量处理 group scope: the current image, or every loaded image when
+    // 作用范围 is 「所有图片」. Counts cover the SAME set the button will rewrite,
+    // so the (n) badge never lies.
     // 「所有图片」排除被标记跳过的页面（isSkipped = 不参与整批处理），与 3 个
     // 批量函数的过滤保持一致；「当前图片」是点名命令，跳过与否都照跑。
     const scopedImages = imageScope === 'all'
       ? images.filter(img => !img.isSkipped)
       : [image];
-    // 可预览 = 被 AI（或手动）冻结、还挂着译文的框；关掉「只预览冻结的框」时，
-    // 已经嵌好字的框也算进去。不限定 text_free：气泡内的复杂文字同样会被判定为
-    // 冻结。底图已由 AI 擦干净的（aiErasedBase）不涂底色，与 whitenInImage 的
-    // 过滤条件保持一致。
-    const previewOnlyFrozen = config.editorPreviewOnlyFrozen !== false;
-    const previewCount = scopedImages.reduce((n, img) => n + img.regions.filter(r =>
+    // 可铺色 = 冻结框 ∪ 本功能已经铺过色的框（重复执行 = 换色），与
+    // fillFrozenInImage 的过滤条件保持一致；AI 独占框 / AI「擦除」产物底图都不算。
+    const isFillable = (r: typeof image.regions[number]) =>
       !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase &&
-      (!!r.editorFrozenText?.trim() || (!previewOnlyFrozen && !!r.editorText?.trim()))
-    ).length, 0);
-    // 反向：被「临时预览译文」涂白过、已经排上文字的框（editorWhitedOut 只有它会设）。
-    const endPreviewCount = scopedImages.reduce((n, img) => n + img.regions.filter(r =>
-      !r.contextOnly && !isAiOwned(r) && !!r.editorWhitedOut && !!r.editorText?.trim()
+      (!!r.editorFrozenText?.trim() || (!!r.editorWhitedOut && !!r.editorText?.trim()));
+    const fillCount = scopedImages.reduce((n, img) => n + img.regions.filter(isFillable).length, 0);
+    // 可退回冻结 = 已经铺过色的框（editorWhitedOut 只有本功能会设）。
+    const filledCount = scopedImages.reduce((n, img) => n + img.regions.filter(r =>
+      !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase &&
+      !!r.editorWhitedOut && !!r.editorText?.trim()
     ).length, 0);
     // 重新擦除的目标：编辑器自己泛洪擦除过的框（AI「擦除」产物不算，与
     // isReerasableRegion 共用同一份判定）。「只擦除气泡内的文字」开着时计数
@@ -1538,8 +1534,8 @@ const EditorDock: React.FC<EditorDockProps> = ({
       n + img.regions.filter(r => isReerasableRegion(r, bubbleOnlyErase)).length, 0);
 
     const runTranslate = () => (imageScope === 'all' ? onTranslateAll() : onTranslate());
-    /** 三个批量按钮共用的二次确认：作用范围是「所有图片」时先 arm 再执行。 */
-    const armOrRun = (dir: 'preview' | 'end' | 'reerase', run: () => void) => {
+    /** 批量按钮共用的二次确认：作用范围是「所有图片」时先 arm 再执行。 */
+    const armOrRun = (dir: 'measured' | 'white' | 'black' | 'unfill' | 'reerase', run: () => void) => {
       if (imageScope === 'all' && confirmDir !== dir) {
         setConfirmDir(dir);
         window.setTimeout(() => setConfirmDir(d => (d === dir ? null : d)), 3000);
@@ -1548,13 +1544,13 @@ const EditorDock: React.FC<EditorDockProps> = ({
       setConfirmDir(null);
       run();
     };
-    const runPreview = () => {
+    const runFill = (mode: 'measured' | 'white' | 'black') => {
       const isAll = imageScope === 'all';
-      armOrRun('preview', () => (isAll ? onPreviewFrozenTextAll() : onPreviewFrozenText()));
+      armOrRun(mode, () => (isAll ? onFillFrozenAll(mode) : onFillFrozen(mode)));
     };
-    const runEndPreview = () => {
+    const runUnfill = () => {
       const isAll = imageScope === 'all';
-      armOrRun('end', () => (isAll ? onEndPreviewAll() : onEndPreview()));
+      armOrRun('unfill', () => (isAll ? onUnfillFrozenAll() : onUnfillFrozen()));
     };
     const runReerase = () => {
       const isAll = imageScope === 'all';
@@ -1694,85 +1690,52 @@ const EditorDock: React.FC<EditorDockProps> = ({
             </div>
           )}
 
-          {/* 冻结译文的临时预览。和上面的「作用范围 / 翻译」用分隔线拉开距离：
-              这两个按钮动的是画面（涂白 + 排字），和"只是跑一次翻译"混在一起
-              误点代价太高。 */}
+          {/* 冻结框批量处理。和上面的「作用范围 / 翻译」用分隔线拉开距离：这几个
+              按钮动的是画面（铺底色 + 排字），和"只是跑一次翻译"混在一起误点
+              代价太高。 */}
           {config.enableTranslationMode && (
             <div className="pt-2.5 mt-1 border-t border-skin-border/60 space-y-1.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-bold text-skin-muted">{t(lang, 'editorPreviewGroup')}</span>
-                <HelpTip text={t(lang, 'editorPreviewGroupTip')} />
+                <span className="text-[10px] font-bold text-skin-muted">{t(lang, 'editorFrozenGroup')}</span>
+                <HelpTip text={t(lang, 'editorFrozenGroupTip')} />
               </div>
+              {(['measured', 'white', 'black'] as const).map(mode => (
+                <button
+                  key={mode}
+                  onClick={() => runFill(mode)}
+                  disabled={busy || fillCount === 0}
+                  className={`w-full px-2 py-1.5 text-[10px] font-bold rounded transition-colors disabled:opacity-50 ${
+                    confirmDir === mode
+                      ? 'border border-rose-500 text-white bg-rose-500 hover:bg-rose-600 animate-pulse'
+                      : mode === 'measured'
+                        ? 'border border-violet-300 text-violet-600 bg-violet-500/10 hover:bg-violet-500/20'
+                        : 'border border-skin-border text-skin-muted hover:text-skin-primary hover:border-skin-primary hover:bg-skin-fill'
+                  }`}
+                  title={
+                    confirmDir === mode
+                      ? t(lang, 'editorFillConfirmTip')
+                      : t(lang, mode === 'measured' ? 'editorFillMeasuredTip' : mode === 'white' ? 'editorFillWhiteTip' : 'editorFillBlackTip')
+                  }
+                >
+                  {confirmDir === mode
+                    ? t(lang, 'editorConfirmTwice')
+                    : <>{t(lang, mode === 'measured' ? 'editorFillMeasured' : mode === 'white' ? 'editorFillWhite' : 'editorFillBlack')}{fillCount > 0 ? ` (${fillCount})` : ''}</>}
+                </button>
+              ))}
               <button
-                onClick={runPreview}
-                disabled={busy || previewCount === 0}
+                onClick={runUnfill}
+                disabled={busy || filledCount === 0}
                 className={`w-full px-2 py-1.5 text-[10px] font-bold rounded transition-colors disabled:opacity-50 ${
-                  confirmDir === 'preview'
-                    ? 'border border-rose-500 text-white bg-rose-500 hover:bg-rose-600 animate-pulse'
-                    : 'border border-violet-300 text-violet-600 bg-violet-500/10 hover:bg-violet-500/20'
-                }`}
-                title={
-                  confirmDir === 'preview'
-                    ? t(lang, 'editorPreviewConfirmTip')
-                    : imageScope === 'all' ? t(lang, 'editorPreviewTextAllTip') : t(lang, 'editorPreviewTextTip')
-                }
-              >
-                {confirmDir === 'preview'
-                  ? t(lang, 'editorConfirmTwice')
-                  : <>{t(lang, 'editorPreviewText')}{previewCount > 0 ? ` (${previewCount})` : ''}</>}
-              </button>
-              <button
-                onClick={runEndPreview}
-                disabled={busy || endPreviewCount === 0}
-                className={`w-full px-2 py-1.5 text-[10px] font-bold rounded transition-colors disabled:opacity-50 ${
-                  confirmDir === 'end'
+                  confirmDir === 'unfill'
                     ? 'border border-rose-500 text-white bg-rose-500 hover:bg-rose-600 animate-pulse'
                     : 'border border-skin-border text-skin-muted hover:text-skin-primary hover:border-skin-primary hover:bg-skin-fill'
                 }`}
-                title={confirmDir === 'end' ? t(lang, 'editorPreviewConfirmTip') : t(lang, 'editorEndPreviewTip')}
+                title={confirmDir === 'unfill' ? t(lang, 'editorFillConfirmTip') : t(lang, 'editorUnfillFrozenTip')}
               >
-                {confirmDir === 'end'
+                {confirmDir === 'unfill'
                   ? t(lang, 'editorConfirmTwice')
-                  : <>{t(lang, 'editorEndPreview')}{endPreviewCount > 0 ? ` (${endPreviewCount})` : ''}</>}
+                  : <>{t(lang, 'editorUnfillFrozen')}{filledCount > 0 ? ` (${filledCount})` : ''}</>}
               </button>
-
-              {/* 预览的高级设置：底色（白 / 黑）+ 是否只预览冻结的框。 */}
-              <AdvancedBlock
-                open={previewAdvOpen}
-                onToggle={() => setPreviewAdvOpen(o => !o)}
-                label={t(lang, 'editorAdvancedSettings')}
-              >
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-bold text-skin-text leading-tight">{t(lang, 'editorPreviewFill')}</span>
-                  <HelpTip text={t(lang, 'editorPreviewFillTip')} />
-                  <div className="ml-auto flex border border-skin-border rounded overflow-hidden">
-                    {(['white', 'black'] as const).map(v => (
-                      <button
-                        key={v}
-                        onClick={() => onConfigChange('editorPreviewFillColor', v)}
-                        disabled={busy}
-                        className={`px-2 py-0.5 text-[9px] font-bold transition-colors disabled:opacity-50 ${
-                          (config.editorPreviewFillColor ?? 'white') === v
-                            ? 'bg-skin-primary text-white'
-                            : 'text-skin-muted hover:bg-skin-primary/10'
-                        }`}
-                      >
-                        {t(lang, v === 'white' ? 'editorColorWhite' : 'editorColorBlack')}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-bold text-skin-text leading-tight">{t(lang, 'editorPreviewOnlyFrozen')}</span>
-                  <HelpTip text={t(lang, 'editorPreviewOnlyFrozenTip')} />
-                  <span className="ml-auto">
-                    <DockToggle
-                      checked={config.editorPreviewOnlyFrozen !== false}
-                      onChange={(v) => onConfigChange('editorPreviewOnlyFrozen', v)}
-                    />
-                  </span>
-                </div>
-              </AdvancedBlock>
             </div>
           )}
 
@@ -1796,7 +1759,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
               }`}
               title={
                 confirmDir === 'reerase'
-                  ? t(lang, 'editorPreviewConfirmTip')
+                  ? t(lang, 'editorFillConfirmTip')
                   : imageScope === 'all'
                     ? t(lang, 'editorReeraseAllTip')
                     : reeraseCount === 0 ? t(lang, 'editorReeraseNoneTip') : t(lang, 'editorReeraseTip')

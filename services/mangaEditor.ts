@@ -1,6 +1,6 @@
 import { Region, RedrawIntent, effectiveIntentOf } from '../types';
 import { loadImage, releaseObjectURL, previewPixelSize } from './imageUtils';
-import { eraseTextInCanvasAuto, EraseKind, EraseStats } from './textErase';
+import { eraseTextInCanvasAuto, assessEraseViaBackend, EraseKind, EraseStats, EraseAssessment } from './textErase';
 import { runWithConcurrency } from './concurrencyUtils';
 import { layoutText, drawTextLayout, measureLayoutBlock } from './textLayout';
 
@@ -297,45 +297,45 @@ const maskBitmap = async (pngBase64: string): Promise<ImageBitmap | null> => {
   }
 };
 
+/** 擦除 ROI 的输入：ROI 尺寸的画布 + 对齐到 ROI 坐标系的两份掩码。 */
+interface EraseInput {
+  canvas: HTMLCanvasElement;
+  roi: PxRect;
+  /** 擦除用掩码（只由「文字掩码精准擦除」决定；关着就绝不发）。 */
+  maskPng?: string;
+  /** 取色专用掩码（自动取色要它，但它绝不参与擦除）。 */
+  inkMaskPng?: string;
+}
+
+/** 擦除模式：被气泡框包住的文字按「泡内」处理，否则看检测类别。 */
+const eraseKindOf = (
+  region: Region,
+  contextBubbles: Region[] | undefined,
+  imgW: number,
+  imgH: number
+): EraseKind =>
+  findCoveringBubbleBox(region, contextBubbles, imgW, imgH)
+    ? 'bubble'
+    : region.detectedClass === 'text_free' ? 'free' : 'bubble';
+
 /**
- * 擦掉一格的原文：在放大 ROI 上跑后端 `/erase`（不可用则回落本地算法），就地改
- * canvas。
- *
- * 合成器（外面还包一层缓存）与「翻译前预擦除整页」共用这一份 —— 几何
- * （resolveEraseRect）、kind 判定、dilate / inpaint_radius 参数、算法本身全在这里，
- * 两处不可能各说各话。
+ * 裁出擦除 ROI（气泡 ∪ 文本框 + 边距）并把框上的文字掩码对齐到 ROI 坐标系。
+ * 真正擦除与 dry-run 判据共用这一份准备逻辑，保证两者看到的是同一张图。
  */
-export const eraseRegionRoi = async (
+const prepareEraseRoi = async (
   source: CanvasImageSource,
   region: Region,
   options: {
     imgW: number;
     imgH: number;
-    /** 被气泡框包住的文字按「泡内」处理（见 findCoveringBubbleBox）。 */
     contextBubbles?: Region[];
     pythonBackendUrl?: string;
-    /** **擦除**是否使用文字掩码，只由「文字掩码精准擦除」（detectionTextMask）
-     *  决定。关着时即使框上存着检测阶段的掩码也绝不作为擦除掩码发给后端，
-     *  擦除完全走洞检测；自动取色要的那份掩码走 `wantInk` / `ink_mask`，
-     *  两者互不影响。默认 false。 */
     useTextMask?: boolean;
-    /** 这一趟想要墨色：有掩码（mask / ink_mask）时后端顺手量出来带回去，没有就
-     *  只做擦除。**不许诺**后端替你补做模型推理 —— 那要 measureOnly。 */
     wantInk?: boolean;
-    /** 这一趟只为取色（丢弃画面）：允许后端在没有掩码时自跑 comic-text-detector
-     *  补一份（实测 2.4s/次，与 ROI 大小无关）。只有后台补色用它，普通擦除绝不
-     *  能带 —— 否则每次擦除凭空多两秒多。见 server/app.py 的 /erase。 */
-    measureOnly?: boolean;
   }
-): Promise<ErasedRoi> => {
+): Promise<EraseInput> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
-    useTextMask = false, wantInk = false, measureOnly = false } = options;
-  // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
-  // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
-  // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
-  const kind: EraseKind = findCoveringBubbleBox(region, contextBubbles, imgW, imgH)
-    ? 'bubble'
-    : region.detectedClass === 'text_free' ? 'free' : 'bubble';
+    useTextMask = false, wantInk = false } = options;
   // Erase on the enlarged ROI (bubble ∪ text box + margin), not on the bare
   // text box — see resolveEraseRect.
   const roi = resolveEraseRect(region, contextBubbles, imgW, imgH);
@@ -384,6 +384,49 @@ export const eraseRegionRoi = async (
       console.warn('text mask alignment failed, erasing without it', e);
     }
   }
+  return { canvas, roi, maskPng, inkMaskPng };
+};
+
+/**
+ * 擦掉一格的原文：在放大 ROI 上跑后端 `/erase`（不可用则回落本地算法），就地改
+ * canvas。
+ *
+ * 合成器（外面还包一层缓存）与「翻译前预擦除整页」共用这一份 —— 几何
+ * （resolveEraseRect）、kind 判定、dilate / inpaint_radius 参数、算法本身全在这里，
+ * 两处不可能各说各话。
+ */
+export const eraseRegionRoi = async (
+  source: CanvasImageSource,
+  region: Region,
+  options: {
+    imgW: number;
+    imgH: number;
+    /** 被气泡框包住的文字按「泡内」处理（见 findCoveringBubbleBox）。 */
+    contextBubbles?: Region[];
+    pythonBackendUrl?: string;
+    /** **擦除**是否使用文字掩码，只由「文字掩码精准擦除」（detectionTextMask）
+     *  决定。关着时即使框上存着检测阶段的掩码也绝不作为擦除掩码发给后端，
+     *  擦除完全走洞检测；自动取色要的那份掩码走 `wantInk` / `ink_mask`，
+     *  两者互不影响。默认 false。 */
+    useTextMask?: boolean;
+    /** 这一趟想要墨色：有掩码（mask / ink_mask）时后端顺手量出来带回去，没有就
+     *  只做擦除。**不许诺**后端替你补做模型推理 —— 那要 measureOnly。 */
+    wantInk?: boolean;
+    /** 这一趟只为取色（丢弃画面）：允许后端在没有掩码时自跑 comic-text-detector
+     *  补一份（实测 2.4s/次，与 ROI 大小无关）。只有后台补色用它，普通擦除绝不
+     *  能带 —— 否则每次擦除凭空多两秒多。见 server/app.py 的 /erase。 */
+    measureOnly?: boolean;
+  }
+): Promise<ErasedRoi> => {
+  const { imgW, imgH, contextBubbles, pythonBackendUrl,
+    useTextMask = false, wantInk = false, measureOnly = false } = options;
+  // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
+  // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
+  // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
+  const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
+  const { canvas, roi, maskPng, inkMaskPng } = await prepareEraseRoi(source, region, {
+    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk,
+  });
 
   const outcome = await eraseTextInCanvasAuto(canvas, pythonBackendUrl, kind, {
     kind,
@@ -395,6 +438,36 @@ export const eraseRegionRoi = async (
     measureOnly,
   });
   return { canvas, roi, stats: outcome.stats };
+};
+
+/**
+ * 「本地擦除能不能把这一格擦干净」的判据 —— 翻译落库时用它决定这一格是
+ * 「擦除 + 嵌字」还是「冻结等 AI 重绘」。
+ *
+ * 走的是后端 `/erase?dry_run=1`：同一套底色泛洪 + 洞检测，但不 inpaint（那是最
+ * 贵的一步），所以判据与实际擦除效果同源、又几乎不花时间。
+ *
+ * 后端不在线 / 判不出来时返回 null，调用方按「判不出来」处理（照常擦除嵌字），
+ * 绝不因为一个增强功能把翻译主流程绊倒。
+ */
+export const assessRegionErase = async (
+  source: CanvasImageSource,
+  region: Region,
+  options: {
+    imgW: number;
+    imgH: number;
+    contextBubbles?: Region[];
+    pythonBackendUrl?: string;
+    useTextMask?: boolean;
+  }
+): Promise<EraseAssessment | null> => {
+  if (!options.pythonBackendUrl) return null;
+  const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false } = options;
+  const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
+  const { canvas, maskPng } = await prepareEraseRoi(source, region, {
+    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk: false,
+  });
+  return assessEraseViaBackend(canvas, pythonBackendUrl, kind, { maskPng });
 };
 
 /** 只量墨色、不改画面：给「检测没给色、也没走过擦除」的框做后台补色。
@@ -676,8 +749,9 @@ export type EditorRegionDisplay = 'completed' | 'erased' | 'frozen' | 'pending';
 /**
  * 由数据推导「这一格在编辑器里显示成什么」。规则（按优先级）：
  *  - 编辑器自己嵌字完成（editorComposited）→ 已完成；
- *  - 有效场景=翻译 且 AI 已完成（译文已画进图）→ 已冻结；
- *  - 有效场景=擦除 且 AI 已完成（本框底图已干净）→ 已擦除；
+ *  - AI 重绘独占（AI 已把结果画进图里，编辑器改不动 —— 见 useMangaEditor 的
+ *    isAiOwned）→ 已完成；
+ *  - 有效场景=擦除 且 AI 已完成（本框底图已干净，仍可继续排字）→ 已擦除；
  *  - 有 held-back 译文 → 已冻结；
  *  - 已擦除（本地泛洪 / AI 擦除底图）→ 已擦除；
  *  - 其余 completed（手工回填 / 旧版 AI 贴图）→ 已完成。
@@ -691,7 +765,14 @@ export const editorRegionDisplay = (
   // 已完成的框用它"完成时"的场景（见 effectiveIntentOf），不跟随当前默认场景。
   const intent = effectiveIntentOf(region, defaultIntent);
   if (region.status === 'completed' && region.editorComposited) return 'completed';
-  if (intent === 'translate' && region.status === 'completed' && !region.editorComposited) return 'frozen';
+  // AI 重绘优先级高于编辑器：这一格的画面就是 AI 的产物，编辑器既不能改也不该
+  // 再往上排字（isAiOwned 拦住了所有编辑入口），所以它就是「已完成」。
+  // 以前这里显示成「已冻结」（AI 翻译意图 + 已完成 + 非编辑器合成），但冻结的含义
+  // 是「编辑器还握着一份没上屏的译文等你处理」—— 对 AI 成品是误导。翻译阶段主动
+  // 冻结的框被 AI 重绘接手之后尤其明显：整页都显示成冻结，用户以为还有一堆译文
+  // 悬着。画布上的冻结样式本来就排除了 AI 独占框（见 EditorCanvas 的
+  // isFrozenRegion），这里只是让徽标与之一致。
+  if (region.status === 'completed' && !region.editorComposited && !region.aiErasedBase) return 'completed';
   if (intent === 'erase' && region.aiErasedBase && !region.editorComposited) return 'erased';
   if (region.editorFrozenText?.trim()) return 'frozen';
   if (region.editorErased || region.aiErasedBase) return 'erased';
@@ -911,15 +992,20 @@ export const compositeRegionPatch = async (
     ? { ...region.editorStyle, color: measuredColor, outlineColor: undefined, outlineWidth: undefined }
     : region.editorStyle;
   // 「临时预览译文」的底色：白（历史行为）或黑（深色画面用）。铺的是纯色，所以
-  // 字色和底色撞了就得翻到另一边 —— 黑底黑字 / 白底白字什么都看不见。描边色跟着
-  // 用底色（与底色融为一体，不会画出一圈突兀的灰边）。这只是预览的渲染，数据层
-  // 的字色一动不动。
-  const whiteoutFill = region.editorWhiteoutFill === 'black' ? '#000000' : '#ffffff';
-  const fillIsBlack = whiteoutFill === '#000000';
+  // 整格铺色（冻结框批量处理用）：白 / 黑 / **实测底色**（后端 dry-run 量到的
+  // bg_color，比纯白膏药自然得多）。字色和底色撞了就得翻到另一边 —— 黑底黑字 /
+  // 白底白字什么都看不见；描边色跟着用底色（与底色融为一体，不会画出一圈突兀的
+  // 灰边）。这里只改这一版贴图的渲染，数据层的字色一动不动。
+  const whiteoutFill = region.editorWhiteoutFill === 'black'
+    ? '#000000'
+    : region.editorWhiteoutFill === 'measured'
+      ? (region.editorWhiteoutColor || '#ffffff')
+      : '#ffffff';
+  const fillIsDark = isDarkColor(whiteoutFill);
   const needContrastFlip = region.editorWhitedOut
-    && (fillIsBlack ? isDarkColor(styleAfterMeasure?.color) : !isDarkColor(styleAfterMeasure?.color));
+    && (fillIsDark ? isDarkColor(styleAfterMeasure?.color) : !isDarkColor(styleAfterMeasure?.color));
   const layoutStyle = needContrastFlip
-    ? { ...styleAfterMeasure, color: fillIsBlack ? '#ffffff' : '#000000', outlineColor: whiteoutFill, outlineWidth: undefined }
+    ? { ...styleAfterMeasure, color: fillIsDark ? '#ffffff' : '#000000', outlineColor: whiteoutFill, outlineWidth: undefined }
     : styleAfterMeasure;
 
   // ── 2. Layout: its block bounds decide the overflow margin ────────────────

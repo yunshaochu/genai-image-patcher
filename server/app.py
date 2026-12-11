@@ -32,7 +32,7 @@ from flask_cors import CORS
 
 import comic_text_seg
 from erase import (erase_bubble_roi, erase_free_roi_floodfill,
-                   measure_ink_color)
+                   measure_ink_color, assess_roi_complexity)
 from inference_rtdetr import CLASS_NAMES, ComicDetector
 
 
@@ -518,6 +518,8 @@ def erase():
       - measure_only: 可选，显式声明「这次只为取色」。**只有带它时**后端才会在
         没有掩码的情况下自己跑 comic-text-detector（2.4s/次），普通擦除请求永远
         不会触发逐 ROI 推理
+      - dry_run: 可选，只要判据不要画面。返回 JSON（verdict / reasons / 原始度量）
+        而不是 PNG —— 前端用它决定这一格擦除嵌字还是冻结，见 erase.py
 
     返回：image/png 二进制（与原图同尺寸）；失败返回 JSON {success:false,error}
 
@@ -555,6 +557,15 @@ def erase():
                     text_mask = m > 127
             except Exception as e:
                 return json_error(f'invalid mask: {type(e).__name__}: {e}')
+
+        # dry_run：只要判据，不要画面。跑的是与真正擦除同一套底色泛洪 + 洞检测，
+        # 只是不 inpaint（inpaint 是这里最贵的一步）。前端拿它决定这一格是
+        # 「擦除 + 嵌字」还是「冻结等 AI 重绘」，所以判据必须与擦除同源 ——
+        # 见 erase.assess_roi_complexity。
+        dry_run = request.form.get('dry_run') in ('1', 'true', 'yes')
+        if dry_run:
+            assessment = assess_roi_complexity(img, kind, text_mask=text_mask)
+            return jsonify({'success': True, **assessment})
 
         # 取色专用掩码：关闭「文字掩码精准擦除」时擦除不能用它，但自动取色
         # 仍需要模型轮廓圈笔画（前端把同一份掩码发到 ink_mask）。解析失败就

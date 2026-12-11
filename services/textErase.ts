@@ -179,6 +179,71 @@ export const eraseTextInCanvasViaBackend = async (
 };
 
 /**
+ * 「本地擦除能不能擦干净」的判据（后端 `/erase?dry_run=1`，**不 inpaint**）。
+ *
+ * 走的是与真正擦除同一套底色泛洪 + 洞检测，只是省掉最贵的 inpaint，所以判据
+ * 与实际擦除效果同源。调用方据此决定这一格是「擦除 + 嵌字」还是「冻结等 AI
+ * 重绘」（见 services/mangaEditor.ts → assessRegionErase）。
+ *
+ * 任何失败（后端不在线 / 超时 / 坏响应 / 老后端不认 dry_run）都返回 null ——
+ * 调用方按「判不出来」处理，绝不因为一个增强功能把主流程绊倒。
+ */
+export interface EraseAssessment {
+  verdict: 'flat' | 'complex';
+  /** 判成 complex 的原因（bg-not-flat / bg-not-found），仅供排查。 */
+  reasons: string[];
+  /** 底色区 R 的中位色 —— 冻结框批量「实测底色平铺」直接用它。 */
+  bgColor?: string;
+  textColor?: string;
+  bgFrac?: number;
+  bgStd?: number;
+  textRatio?: number;
+}
+
+export const assessEraseViaBackend = async (
+  canvas: HTMLCanvasElement,
+  backendBaseUrl: string,
+  kind: EraseKind,
+  options: { maskPng?: string; timeoutMs?: number } = {}
+): Promise<EraseAssessment | null> => {
+  const blob = await new Promise<Blob | null>(r => canvas.toBlob(r, 'image/png'));
+  if (!blob) return null;
+
+  const form = new FormData();
+  form.append('image', blob, 'crop.png');
+  form.append('kind', kind);
+  form.append('dry_run', '1');
+  if (options.maskPng) form.append('mask', options.maskPng);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs ?? 20000);
+  try {
+    const resp = await fetch(`${backendBaseUrl.replace(/\/+$/, '')}/erase`, {
+      method: 'POST',
+      body: form,
+      mode: 'cors',
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.success || (data.verdict !== 'flat' && data.verdict !== 'complex')) return null;
+    return {
+      verdict: data.verdict,
+      reasons: Array.isArray(data.reasons) ? data.reasons : [],
+      bgColor: typeof data.bg_color === 'string' ? data.bg_color : undefined,
+      textColor: typeof data.text_color === 'string' ? data.text_color : undefined,
+      bgFrac: typeof data.bg_frac === 'number' ? data.bg_frac : undefined,
+      bgStd: typeof data.bg_std === 'number' ? data.bg_std : undefined,
+      textRatio: typeof data.text_ratio === 'number' ? data.text_ratio : undefined,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
  * Smart erase: try the backend first (best quality), fall back to the local
  * pure-frontend algorithm when the backend is unreachable. Either path also
  * reports the ink colour it measured (see EraseStats).

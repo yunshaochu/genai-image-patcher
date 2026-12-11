@@ -256,7 +256,109 @@ def _measure_text_stats(bgr_roi, text, R, dark_text, ink_mask=None):
     return stats
 
 
-def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None):
+# ── 「本地擦除能不能擦干净」的判据（dry-run，不 inpaint）──────────────
+#
+# 擦除算法内部其实早就知道这一趟靠不靠谱（底色泛洪找没找到底、底色平不平），
+# 只是这些信息以前只用于选 inpaint 策略，从没往上传。dry-run 就是把它们原样
+# 回传，让前端在**擦之前**决定这一格是「擦除 + 嵌字」还是「冻结等 AI 重绘」。
+#
+# 判据只用两条（实测见 dryrun 冒烟测试）：
+#  - bg_std：底色区 R 的灰度标准差 —— **唯一真正能区分的信号**。纯色泡底
+#    实测 0.5~0.8，渐变 ~28，网点 ~66，噪声 ~35。`_inpaint_holes` 里 flat_fill
+#    的门槛是 12（"够平就平铺中位色"），24 是「明显不平」的一档。
+#  - bg_frac < 0.08：泛洪几乎没找到底色（`_pick_bubble_bg` 窗口的下限）。
+#    典型是框紧贴文字时 R 退化成文字本身（注释里实测只覆盖 4.5%），此时洞
+#    = 整块画面，擦除会把整个框抹平。
+#
+# 刻意**不用**的两条（都踩过坑）：
+#  - `windowed`（三档容差都没落进 0.08~0.85 窗口）：窗口上限 0.85 不是泄漏
+#    指示 —— 框完全落在气泡里时 R 占比就是 0.92+，白底黑字这种最普通的情形
+#    必然 windowed=False（`_pick_bubble_bg` 注释自己写着）。真正的「漏到框外」
+#    由 bg_std 兜住（R 吞进画面后必然不平）。
+#  - `text_ratio`（洞里的文字占比）：它取决于框裁得多紧 —— 大气泡里的小字
+#    天然很低，但那种框擦得干干净净。把它当复杂度会把好框全冻掉。
+COMPLEX_BG_STD = 24.0
+COMPLEX_MIN_BG_FRAC = 0.08
+
+
+def _representative_bg_color(bgr_roi, R=None, text_mask=None):
+    """「实测底色」：整格平铺时最合适的那个颜色（'#rrggbb'）。
+
+    擦除 stats 里的 `bg_color` 只在泛洪找到底色时才有，而**复杂背景恰恰是找不到
+    底色的那一批** —— 于是最需要平铺的框反而拿不到实测色、只能回落纯白。所以这里
+    独立算一份，三档回落：
+
+      1. 有 comic-text-detector 掩码：非文字像素的中位色（最贴近「底色」）；
+      2. R（泛洪底色区）覆盖够大（≥2%）：R 的中位色；
+      3. 都没有：整块 ROI 的主色簇（文字通常只占少数，背景占多数）。
+
+    永远返回一个颜色，绝不返回 None —— 平铺是「拿一个颜色盖住这一格」，没有颜色
+    就只能涂白，那正是要避免的事。
+    """
+    h, w = bgr_roi.shape[:2]
+    size = h * w
+    if text_mask is not None:
+        tm = np.asarray(text_mask).astype(bool)
+        if tm.shape[:2] == (h, w) and tm.any() and int((~tm).sum()) >= max(16, 0.05 * size):
+            return _bgr_to_hex(np.median(bgr_roi[~tm], axis=0))
+    if R is not None and int(R.sum()) >= max(16, 0.02 * size):
+        return _bgr_to_hex(np.median(bgr_roi[R], axis=0))
+    px = bgr_roi.reshape(-1, 3)
+    cluster, _share = _dominant_cluster(px)
+    if len(cluster) >= _INK_MIN_SAMPLES:
+        return _bgr_to_hex(np.median(cluster, axis=0))
+    return _bgr_to_hex(np.median(px, axis=0))
+
+
+def _fill_metrics(metrics, gray, R, text, stats, bgr_roi=None, text_mask=None):
+    """把这一趟的底色 / 文字统计写进 metrics（None = 调用方不关心）。"""
+    if metrics is None:
+        return
+    size = float(gray.size) or 1.0
+    r_sum = int(R.sum()) if R is not None else 0
+    metrics['bg_frac'] = round(r_sum / size, 4)
+    metrics['bg_std'] = round(float(gray[R].std()), 2) if r_sum > 0 else 0.0
+    metrics['text_pixels'] = int(text.sum())
+    metrics['text_ratio'] = stats.get('text_ratio', 0.0) if stats else 0.0
+    metrics['text_color'] = stats.get('text_color') if stats else None
+    # 实测底色独立算（见 _representative_bg_color）：stats 里的 bg_color 在复杂
+    # 背景上必然是 None，而那正是唯一要用它的情形。
+    metrics['bg_color'] = (
+        _representative_bg_color(bgr_roi, R, text_mask) if bgr_roi is not None
+        else (stats.get('bg_color') if stats else None))
+
+
+def assess_roi_complexity(bgr_roi, kind='bubble', text_mask=None):
+    """不改动画面，只评估「本地擦除能不能把这一格擦干净」。
+
+    走的是与真正擦除**完全相同**的底色泛洪 + 洞检测（同一个 `_inpaint_holes`，
+    只是 dry_run 提前返回），所以判据与实际擦除效果同源，不会各说各话。
+
+    返回 {'verdict': 'flat' | 'complex', 'reasons': [...], 原始度量...}。
+    'complex' = 预计擦不干净（调用方应冻结这一格，而不是先擦出一团糊）。
+    """
+    metrics = {}
+    if kind == 'free':
+        erase_free_roi_floodfill(bgr_roi, dry_run=True, metrics=metrics,
+                                 text_mask=text_mask)
+    else:
+        erase_bubble_roi(bgr_roi, dry_run=True, metrics=metrics,
+                         text_mask=text_mask)
+
+    reasons = []
+    if metrics.get('bg_std', 0.0) >= COMPLEX_BG_STD:
+        reasons.append('bg-not-flat')
+    if metrics.get('bg_frac', 0.0) < COMPLEX_MIN_BG_FRAC:
+        reasons.append('bg-not-found')
+
+    return {'verdict': 'complex' if reasons else 'flat',
+            'reasons': reasons,
+            'kind': kind,
+            **metrics}
+
+
+def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None,
+                   dry_run=False, metrics=None):
     """文字 = R 的洞 ∩ 与底色差异大，再并上文字描边（见 _outline_mask）；
     inpaint 两轮，掩码不越 ext（气泡描边/框外画面）。
 
@@ -284,6 +386,8 @@ def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None):
         # R 退化（flood fill 没找到底色）但有外部掩码：照样干活，只是没有
         # 可靠的 ext 约束和 bg_color 取色。
         if not have_mask:
+            _fill_metrics(metrics, gray, R, np.zeros((h, w), bool), None,
+                          bgr_roi, text_mask)
             return bgr_roi, None
         ext = np.zeros((h, w), bool)
         holes = np.zeros((h, w), bool)
@@ -334,11 +438,19 @@ def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None):
         # 启发式一个像素都没找到，但自动取色仍要工作（关掉精准擦除后擦除就是
         # 纯洞检测，这块可能本来就不用动）。有模型掩码就把墨色量出来带走。
         if ink is None or not ink.any():
+            _fill_metrics(metrics, gray, R, text, None, bgr_roi, text_mask)
             return bgr_roi, None
-        return bgr_roi, _measure_text_stats(
-            bgr_roi, text, R, dark_text, ink_mask=ink)
+        stats = _measure_text_stats(bgr_roi, text, R, dark_text, ink_mask=ink)
+        _fill_metrics(metrics, gray, R, text, stats, bgr_roi, text_mask)
+        return bgr_roi, stats
 
     stats = _measure_text_stats(bgr_roi, text, R, dark_text, ink_mask=ink)
+    _fill_metrics(metrics, gray, R, text, stats, bgr_roi, text_mask)
+    if dry_run:
+        # 判据已经齐了（底色泛洪 + 洞检测 + 取色统计），inpaint 是这里最贵的一步
+        # （实测 400x600 就要 80~100ms，整页尺寸的框到秒级）—— 预测「擦不干净」
+        # 只需要前者，提前返回。
+        return bgr_roi, stats
 
     # 文字 + 描边一起擦：只擦笔画的话，inpaint 的采样边界正好落在宽描边上，
     # 补出来的是描边色（白团）；描边掩码只往"与文字反向偏离底色"的方向长。
@@ -463,7 +575,8 @@ def _pick_bubble_bg(gray, seeds):
     return ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0, False
 
 
-def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None):
+def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
+                     dry_run=False, metrics=None):
     """气泡区域擦除：flood fill 底色 → 洞 = 文字。
 
     `text_mask`（可选）：comic-text-detector 文字掩码裁到本 ROI 的部分，
@@ -478,25 +591,37 @@ def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None):
     再来一次（框在底色里时，边框就是底色），那次找到合理底色才采纳。
 
     返回 `(擦除后的 ROI, stats)`，stats 见 _measure_text_stats。
+
+    `dry_run=True` 时只做判据（不 inpaint，画面原样返回），`metrics` 会被填上
+    这一趟的底色 / 文字统计 —— 见 assess_roi_complexity。
     """
     gray = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2GRAY)
 
     R, windowed = _pick_bubble_bg(gray, _flat_seeds_center(gray))
     roi, stats = _inpaint_holes(bgr_roi, gray, R, dl, rad,
-                                text_mask, ink_mask)
+                                text_mask, ink_mask,
+                                dry_run=dry_run, metrics=metrics)
     # 中心种子找对了底色就到此为止（找到的掩码太小也视为没找对：实测退化的那次
     # text_ratio 只有 0.002，正常情形都在 0.03 以上）。
     if windowed and stats is not None and stats.get('text_ratio', 0) >= 0.01:
+        if metrics is not None:
+            metrics['bg_windowed'] = True
         return roi, stats
 
     R2, windowed2 = _pick_bubble_bg(gray, _border_seeds(gray))
     if windowed2:
+        if metrics is not None:
+            metrics['bg_windowed'] = True
         return _inpaint_holes(bgr_roi, gray, R2, dl, rad,
-                              text_mask, ink_mask)
+                              text_mask, ink_mask,
+                              dry_run=dry_run, metrics=metrics)
+    if metrics is not None:
+        metrics['bg_windowed'] = False
     return roi, stats
 
 
-def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None):
+def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
+                             dry_run=False, metrics=None):
     """text_free 擦除：中心+四边中点 5 个种子各自 flood fill 取并集作为背景 R
     → 洞 = 文字。对渐变背景稳。
 
@@ -511,10 +636,17 @@ def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None
     并集不会被带偏。
 
     返回 `(擦除后的 ROI, stats)`，stats 见 _measure_text_stats。
+
+    `dry_run=True` 时只做判据（不 inpaint，画面原样返回），`metrics` 会被填上
+    这一趟的底色 / 文字统计 —— 见 assess_roi_complexity。free 模式没有
+    `_pick_bubble_bg` 那种「面积窗口」概念，所以 bg_windowed 恒为 None。
     """
     gray = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
     cy, cx = h // 2, w // 2
     cand = [(cx, cy), (cx, 3), (cx, h - 4), (3, cy), (w - 4, cy)]
+    if metrics is not None:
+        metrics['bg_windowed'] = None
     return _inpaint_holes(bgr_roi, gray, _flood_fill_region(gray, cand, 35),
-                          dl, rad, text_mask, ink_mask)
+                          dl, rad, text_mask, ink_mask,
+                          dry_run=dry_run, metrics=metrics)
