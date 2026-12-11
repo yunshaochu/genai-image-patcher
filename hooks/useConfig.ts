@@ -158,6 +158,8 @@ const DEFAULT_CONFIG: AppConfig = {
   eraseOnlyInsideBubble: false,
   // 擦除成功后不自动冻结：擦完还留在编辑器里，是历史行为（嵌字由编辑器继续做）。
   freezeErasedBoxes: false,
+  // 擦除引擎默认走本地（5–30ms）；FLUX 只在用户显式选择时才用（5.5s/框）。
+  eraseEngine: 'local',
   
   // New Logic Toggle
   useFullImageMasking: false,
@@ -319,6 +321,11 @@ export function useConfig() {
         // Ensure the eraser-measured text colour switch exists (off by default)
         if (typeof migratedConfig.editorAutoTextColor === 'undefined') {
             migratedConfig.editorAutoTextColor = false;
+        }
+
+        // 擦除引擎：存量配置一律回落本地（FLUX 要用户显式选，且后端未必就位）
+        if (migratedConfig.eraseEngine !== 'flux') {
+            migratedConfig.eraseEngine = 'local';
         }
 
         // Ensure translation prompt cache slots exist

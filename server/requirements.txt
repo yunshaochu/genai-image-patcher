@@ -1,23 +1,47 @@
-# BananaChange 统一后端依赖 (Windows)
-# 安装: pip install -r requirements.txt
+# BananaChange 统一后端依赖
+#
+# 安装（推荐用项目专属 venv，隔离宿主机环境）：
+#   python -m venv server/.venv
+#   server\.venv\Scripts\python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch torchvision
+#   server\.venv\Scripts\python -m pip install -r server/requirements.txt
+#
+# 为什么不直接装进 anaconda base：diffusers 0.38 要求 transformers >= 5.x
+# （要 Dinov2WithRegistersConfig），而 transformers 5.x 的导入链会碰到 sklearn ——
+# base 里 sklearn 1.5.1 与 numpy 2.5.2 二进制不兼容，升上去会把 RT-DETR 一起弄坏。
+# 详见 docs/擦除模型选型调查.md。
 
+# ── Web 服务 ──────────────────────────────────────────────
+flask>=2.0.0
+flask-cors>=4.0.0
+
+# ── 图像处理 ──────────────────────────────────────────────
 numpy
 opencv-python>=4.1.2
 Pillow>=7.1.2
 
-# PyTorch (CPU版即可运行)
-# 如需GPU加速，请到 https://pytorch.org/get-started/locally/ 选择CUDA版本单独安装
-torch>=1.7.0
-torchvision>=0.8.1
+# ── 检测：RT-DETR (ogkalu/comic-text-and-bubble-detector) ──
+# torch / torchvision 单独用 CUDA 索引装（见文件头），这里只写版本下限。
+torch>=2.4.0
+torchvision>=0.19.0
+transformers>=5.15.0
+safetensors>=0.8.0
+huggingface_hub>=0.34.0
 
-# RT-DETR 依赖
-transformers>=4.38.0
-safetensors>=0.4.0
-huggingface_hub>=0.19.0
+# ── 擦除：FLUX.2 klein 4B（AppConfig.eraseEngine = 'flux'）──
+diffusers>=0.38.0
+accelerate>=1.12.0
+einops
+# GGUF 权重加载（transformer 是 flux-2-klein-4b-Q4_K_M.gguf）
+gguf>=0.10.0
 
 # comic-text-detector 文字掩码走 cv2.dnn 读 ONNX（opencv-python 自带），无新依赖；
-# 模型文件 server/model/comictextdetector.pt.onnx 首次运行自动下载（~90MB）
-
-# API 服务
-flask>=2.0.0
-flask-cors>=4.0.0
+# 模型文件 server/model/comictextdetector.pt.onnx 首次运行自动下载（~90MB）。
+#
+# FLUX.2 klein 4B 权重（约 2.6 GB）不自动下载，缺失时 /health 的 flux.available
+# 为 false、/erase?engine=flux 返回 503。放在 server/model/flux2-klein/：
+#   transformer/flux-2-klein-4b-Q4_K_M.gguf   (unsloth/FLUX.2-klein-4B-GGUF)
+#   transformer/config.json
+#   vae/diffusion_pytorch_model.safetensors + config.json
+#   scheduler/scheduler_config.json
+#   model_index.json
+#   flux2_inpaint_prompt.safetensors           (dreMaz/flux2-klein-inpaint)

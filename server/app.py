@@ -31,8 +31,9 @@ from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
 
 import comic_text_seg
+import flux_erase
 from erase import (erase_bubble_roi, erase_free_roi_floodfill,
-                   measure_ink_color, assess_roi_complexity)
+                   measure_ink_color, assess_roi_complexity, detect_text_mask)
 from inference_rtdetr import CLASS_NAMES, ComicDetector
 
 
@@ -373,6 +374,7 @@ def health():
         'model': model_config['model_name'],
         'model_loaded': detector is not None,
         'text_seg': comic_text_seg.status(),
+        'flux': flux_erase.status(),
         'endpoints': ['/detect', '/erase', '/fonts', '/fonts/<id>'],
     })
 
@@ -520,6 +522,10 @@ def erase():
         不会触发逐 ROI 推理
       - dry_run: 可选，只要判据不要画面。返回 JSON（verdict / reasons / 原始度量）
         而不是 PNG —— 前端用它决定这一格擦除嵌字还是冻结，见 erase.py
+      - engine: local(默认，本地 flood fill + inpaint) | flux(FLUX.2 klein 4B，
+        见 docs/擦除模型选型调查.md）。flux 走子进程，掩码仍由本地那套给出；
+        不返回取色响应头（前端回落原字色）
+      - flux_steps / flux_dilate: 仅 engine=flux 时生效，默认 4 / 17
 
     返回：image/png 二进制（与原图同尺寸）；失败返回 JSON {success:false,error}
 
@@ -600,7 +606,39 @@ def erase():
                       f'{type(e).__name__}: {e}')
                 ink_mask = None
 
-        if kind == 'free':
+        engine = request.form.get('engine', 'local')
+        if engine == 'flux':
+            # FLUX.2 klein 4B（见 docs/擦除模型选型调查.md）：网点泡底 / 低对比
+            # 文字 / 渐变背景这三类本地擦除擦不干净的框交给它。掩码仍由本地那套
+            # 泛洪 + 洞检测给出（或直接用 CTD 模型掩码），FLUX 只负责"把掩码里
+            # 的内容重画成周围的样子"，所以两者的"擦哪儿"定义完全一致。
+            try:
+                m = detect_text_mask(img, kind, text_mask=text_mask)
+                if not m.any():
+                    out, stats = img, None
+                else:
+                    # 取色要在擦除之前量（inpaint 之后笔画像素就没了）。FLUX 路径
+                    # 也走同一份 measure_ink_color，切引擎不丢「自动取色」。
+                    measured = measure_ink_color(img, ink_mask if ink_mask is not None
+                                                 else text_mask)
+                    out, elapsed = flux_erase.erase_roi(
+                        img, m.astype(np.uint8) * 255,
+                        steps=int(request.form.get('flux_steps', 4)),
+                        dilate=int(request.form.get('flux_dilate', 17)))
+                    print(f'[flux] erased ROI {img.shape[1]}x{img.shape[0]} '
+                          f'in {elapsed:.0f}ms')
+                    stats = None
+                    if measured is not None:
+                        total = int(m.sum())
+                        stats = {
+                            'text_color': measured[0],
+                            'text_ratio': round(total / float(m.size), 4) if m.size else 0.0,
+                        }
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                return json_error(f'flux engine failed: {type(e).__name__}: {e}', 503)
+        elif kind == 'free':
             out, stats = erase_free_roi_floodfill(
                 img.copy(), dilate, inpaint_radius,
                 text_mask=text_mask, ink_mask=ink_mask)

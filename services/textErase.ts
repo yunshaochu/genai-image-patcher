@@ -72,6 +72,12 @@ interface EraseOptions {
   /** 取色专用掩码（base64 PNG，与 canvas 同尺寸）。与 maskPng 分开传：
    *  「文字掩码精准擦除」关着时 maskPng 不发，但自动取色仍需要模型轮廓。 */
   inkMaskPng?: string;
+  /**
+   * 擦除引擎：'local'（默认，后端 flood fill + inpaint）| 'flux'（FLUX.2 klein 4B）。
+   * flux 慢得多（实测 5.5s/框，首次还要加载模型 3–9s），所以超时也放宽。
+   * 见 docs/擦除模型选型调查.md。
+   */
+  engine?: 'local' | 'flux';
 }
 
 const DEFAULT_TOLERANCE = 40;
@@ -135,6 +141,7 @@ export const eraseTextInCanvasViaBackend = async (
     form.append('ink_mask', options.inkMaskPng);
   }
   if (options.wantInk) form.append('want_ink', '1');
+  if (options.engine === 'flux') form.append('engine', 'flux');
   // 显式「只为取色」：只有这种请求允许后端在没有掩码时自己跑 CTD（2.4s/次）。
   // 普通擦除请求即便带 want_ink 也不会触发，否则每次擦除凭空多两秒多。
   if (options.measureOnly) form.append('measure_only', '1');
@@ -255,8 +262,19 @@ export const eraseTextInCanvasAuto = async (
   options: EraseOptions = {}
 ): Promise<EraseOutcome> => {
   if (backendBaseUrl) {
-    const res = await eraseTextInCanvasViaBackend(canvas, backendBaseUrl, kind, options);
+    // FLUX 慢得多（5.5s/框 + 首次加载 3–9s），默认 20s 超时不够。
+    const res = await eraseTextInCanvasViaBackend(
+      canvas, backendBaseUrl, kind, options,
+      options.engine === 'flux' ? 180000 : 20000
+    );
     if (res.ok) return res;
+    // 显式选了 FLUX 就不悄悄回落到本地算法：用户点这个选项就是为了看 FLUX 的
+    // 效果，失败时拿本地结果顶替会让人误以为 FLUX 擦得不好。返回 ok=false，
+    // 调用方按「这一格没擦」处理。
+    if (options.engine === 'flux') {
+      console.error('FLUX erasure failed (backend returned non-image / error)');
+      return { ok: false };
+    }
     console.warn('Backend erasure unavailable, falling back to local algorithm');
   }
   // 自动取色只认后端量出来的墨色（后端用 comic-text-detector 掩码取样）。

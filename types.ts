@@ -712,6 +712,20 @@ export interface AppConfig {
    *  批量与「所有」的范围跟 作用范围（当前图片 / 所有图片）一致。 */
   freezeErasedBoxes: boolean;
 
+  /** 擦除引擎：'local'（默认）= 后端 flood fill 洞检测 + OpenCV inpaint，5–30ms；
+   *  'flux' = FLUX.2 klein 4B（4 步，实测 5.5s/框、峰值 3.24 GiB 显存）。
+   *
+   *  flux 专治本地擦除擦不干净的三类：网点泡底（本地会把网点当文字整片抹平）、
+   *  低对比 / 同亮度彩字（灰度阈值一个像素都抓不到）、free + 渐变背景。
+   *  选型与实测数据见 docs/擦除模型选型调查.md。
+   *
+   *  掩码仍由本地那套泛洪 + 洞检测（或 CTD 模型掩码）给出，FLUX 只负责把掩码
+   *  里的内容重画成周围的样子 —— 换引擎不换「擦哪儿」的定义。
+   *
+   *  代价：首次请求要加载模型约 3–9s（之后常驻显存）；模型约 2.6GB，
+   *  需放在 server/model/flux2-klein/，缺失时 /health 的 flux.available 为 false。 */
+  eraseEngine: 'local' | 'flux';
+
   // Logic Switch
   useFullImageMasking: boolean; // Send full image with non-selected areas masked white
   useInvertedMasking: boolean; // New: Selected areas are masked white (AI generates BG), Orginal regions kept.

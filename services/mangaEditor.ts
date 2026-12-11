@@ -416,10 +416,13 @@ export const eraseRegionRoi = async (
      *  补一份（实测 2.4s/次，与 ROI 大小无关）。只有后台补色用它，普通擦除绝不
      *  能带 —— 否则每次擦除凭空多两秒多。见 server/app.py 的 /erase。 */
     measureOnly?: boolean;
+    /** 擦除引擎：'local'（默认）| 'flux'。见 AppConfig.eraseEngine。 */
+    engine?: 'local' | 'flux';
   }
 ): Promise<ErasedRoi> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
-    useTextMask = false, wantInk = false, measureOnly = false } = options;
+    useTextMask = false, wantInk = false, measureOnly = false,
+    engine = 'local' } = options;
   // 被气泡框包住的文字一律按「泡内文字」处理：它的底色就是那层泡底，而 free
   // 模式会把整块泡底也当成「文字」擦掉（实测整块泡底被抹平、白字反而留下）——
   // 检测把锯齿状/异形气泡里的文字标成 text_free 时就会走到那一步。
@@ -436,6 +439,7 @@ export const eraseRegionRoi = async (
     inkMaskPng,
     wantInk,
     measureOnly,
+    engine,
   });
   return { canvas, roi, stats: outcome.stats };
 };
@@ -524,9 +528,12 @@ export const buildErasedPageCanvas = async (
     signal?: AbortSignal;
     /** 「文字掩码精准擦除」开关，透传给 eraseRegionRoi（关闭 = 不用掩码）。 */
     useTextMask?: boolean;
+    /** 擦除引擎，透传给 eraseRegionRoi。 */
+    engine?: 'local' | 'flux';
   }
 ): Promise<HTMLCanvasElement> => {
-  const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false, concurrency = 4, signal } = options;
+  const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false,
+    concurrency = 4, signal, engine = 'local' } = options;
   const canvas = document.createElement('canvas');
   canvas.width = imgW;
   canvas.height = imgH;
@@ -536,7 +543,7 @@ export const buildErasedPageCanvas = async (
 
   const eraseOne = async (region: Region): Promise<void> => {
     try {
-      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask });
+      const erased = await eraseRegionRoi(source, region, { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, engine });
       const cropX = (region.x / 100) * imgW;
       const cropY = (region.y / 100) * imgH;
       const patch = erasedPatchRect(erased.roi, {
@@ -875,7 +882,10 @@ export const compositeRegionPatch = async (
   erasePersist?: EraseCachePersist,
   /** 「文字掩码精准擦除」开关（AppConfig.detectionTextMask）：关闭时擦除不带掩码
    *  （见 eraseRegionRoi）。**照进擦除缓存键** —— 切换开关必须让已缓存的擦除结果失效。 */
-  useTextMask = false
+  useTextMask = false,
+  /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux'。同样**照进擦除缓存键** ——
+   *  切引擎必须重新擦一遍，否则会拿本地擦除的旧结果冒充 FLUX 的。 */
+  eraseEngine: 'local' | 'flux' = 'local'
 ): Promise<CompositeResult | null> => {
   // AI「擦除」产物本身就是这一格的画面：即使这一格现在没有字、没有擦除、没有
   // 画笔（例如刚点了「冻结翻译」把译文撤出来），也必须继续出图 —— 否则贴图会被
@@ -913,7 +923,7 @@ export const compositeRegionPatch = async (
     // composited onto an AI-redrawn bubble (aiBubbleBase), and vice versa.
     // ink2 = 取色算法版本：换了取样域/聚类逻辑后，缓存和持久层里旧的错色
     // （被白描边稀释成淡粉/淡红的那些）必须全部作废，不能继续复用。
-    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2`;
+    const key = `${regionGeomKey(region)}|${roi.x},${roi.y},${roi.w},${roi.h}|${region.aiBubbleBase ? 'ai' : 'orig'}|mask${useTextMask ? 1 : 0}|ink2|${eraseEngine}`;
     let entry = erasedCache.get(region.id);
     if (!entry || entry.geomKey !== key) {
       // 持久层优先：同一几何上次会话已经擦过（图库是恢复出来的，几何一模一样），
@@ -936,6 +946,7 @@ export const compositeRegionPatch = async (
           // 自动取色开着就顺便带走墨色 —— 但只有手上真有掩码时才量得到；缺掩码
           // 的框（手画 / 旧会话）不在这里补推理，交给首帧之后的后台补色。
           wantInk: !!autoTextColor,
+          engine: eraseEngine,
         });
         // 编码成 WebP（见 ERASE_IMAGE_TYPE）：这份 ROI 只算一次、之后被反复重画，
         // 但只会被编码这一次，所以有损编码不会累积；PNG 的编码耗时和落盘体积都不划算。

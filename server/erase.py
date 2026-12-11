@@ -358,7 +358,7 @@ def assess_roi_complexity(bgr_roi, kind='bubble', text_mask=None):
 
 
 def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None,
-                   dry_run=False, metrics=None):
+                   dry_run=False, metrics=None, mask_out=None):
     """文字 = R 的洞 ∩ 与底色差异大，再并上文字描边（见 _outline_mask）；
     inpaint 两轮，掩码不越 ext（气泡描边/框外画面）。
 
@@ -434,6 +434,10 @@ def _inpaint_holes(bgr_roi, gray, R, dl, rad, text_mask=None, ink_mask=None,
     # 擦除本身就用掩码时（ink_mask 没单独给），同一份掩码也是最好的取色域。
     ink = ink_mask if ink_mask is not None else (
         text_mask if have_mask else None)
+    # 外部引擎（FLUX）只要掩码、不要画面：把这一趟实际认定的文字区交出去。
+    # 走的是同一套泛洪 + 洞检测，所以与本地擦除看到的是同一批像素。
+    if mask_out is not None:
+        mask_out['text'] = text.copy()
     if not text.any():
         # 启发式一个像素都没找到，但自动取色仍要工作（关掉精准擦除后擦除就是
         # 纯洞检测，这块可能本来就不用动）。有模型掩码就把墨色量出来带走。
@@ -576,7 +580,7 @@ def _pick_bubble_bg(gray, seeds):
 
 
 def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
-                     dry_run=False, metrics=None):
+                     dry_run=False, metrics=None, mask_out=None):
     """气泡区域擦除：flood fill 底色 → 洞 = 文字。
 
     `text_mask`（可选）：comic-text-detector 文字掩码裁到本 ROI 的部分，
@@ -600,7 +604,8 @@ def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
     R, windowed = _pick_bubble_bg(gray, _flat_seeds_center(gray))
     roi, stats = _inpaint_holes(bgr_roi, gray, R, dl, rad,
                                 text_mask, ink_mask,
-                                dry_run=dry_run, metrics=metrics)
+                                dry_run=dry_run, metrics=metrics,
+                                mask_out=mask_out)
     # 中心种子找对了底色就到此为止（找到的掩码太小也视为没找对：实测退化的那次
     # text_ratio 只有 0.002，正常情形都在 0.03 以上）。
     if windowed and stats is not None and stats.get('text_ratio', 0) >= 0.01:
@@ -614,14 +619,15 @@ def erase_bubble_roi(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
             metrics['bg_windowed'] = True
         return _inpaint_holes(bgr_roi, gray, R2, dl, rad,
                               text_mask, ink_mask,
-                              dry_run=dry_run, metrics=metrics)
+                              dry_run=dry_run, metrics=metrics,
+                              mask_out=mask_out)
     if metrics is not None:
         metrics['bg_windowed'] = False
     return roi, stats
 
 
 def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None,
-                             dry_run=False, metrics=None):
+                             dry_run=False, metrics=None, mask_out=None):
     """text_free 擦除：中心+四边中点 5 个种子各自 flood fill 取并集作为背景 R
     → 洞 = 文字。对渐变背景稳。
 
@@ -649,4 +655,24 @@ def erase_free_roi_floodfill(bgr_roi, dl=3, rad=6, text_mask=None, ink_mask=None
         metrics['bg_windowed'] = None
     return _inpaint_holes(bgr_roi, gray, _flood_fill_region(gray, cand, 35),
                           dl, rad, text_mask, ink_mask,
-                          dry_run=dry_run, metrics=metrics)
+                          dry_run=dry_run, metrics=metrics, mask_out=mask_out)
+
+
+def detect_text_mask(bgr_roi, kind='bubble', text_mask=None):
+    """只取「这一格哪些像素是文字」的掩码，不擦除、不 inpaint。
+
+    给外部擦除引擎（FLUX，见 flux_client.py）用：它需要一张掩码，但对画面本身
+    一无所知。走的是与本地擦除**同一套**底色泛洪 + 洞检测，所以两者圈定的是
+    同一批像素 —— 换引擎不会换掉「要擦哪儿」的定义。
+
+    有 CTD 模型掩码（text_mask）时直接用它：模型逐像素指认的比启发式准，
+    尤其彩色字 / 极性难例。返回 bool 掩码，形状与 bgr_roi 一致。
+    """
+    if text_mask is not None and bool(np.asarray(text_mask).any()):
+        return np.asarray(text_mask).astype(bool)
+    out = {}
+    if kind == 'free':
+        erase_free_roi_floodfill(bgr_roi, dry_run=True, mask_out=out)
+    else:
+        erase_bubble_roi(bgr_roi, dry_run=True, mask_out=out)
+    return out.get('text', np.zeros(bgr_roi.shape[:2], bool))

@@ -242,6 +242,28 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                     <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'pythonBackendTip')}</p>
                 </div>
             )}
+
+            {(showDetection || showEditor) && (
+                <div className="pt-2 border-t border-skin-border/50">
+                    <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                            <span className="truncate">{t(lang, 'eraseEngineLabel')}</span>
+                            <HelpTip text={t(lang, 'eraseEngineDesc')} />
+                        </span>
+                        <select
+                            value={config.eraseEngine}
+                            onChange={(e) => onChange('eraseEngine', e.target.value as 'local' | 'flux')}
+                            className="p-1 text-[10px] border border-skin-border rounded-lg bg-skin-surface text-skin-text shrink-0 focus:border-skin-primary focus:ring-1 focus:ring-skin-primary/50"
+                        >
+                            <option value="local">{t(lang, 'eraseEngineLocal')}</option>
+                            <option value="flux">{t(lang, 'eraseEngineFlux')}</option>
+                        </select>
+                    </div>
+                    {config.eraseEngine === 'flux' && (
+                        <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
+                    )}
+                </div>
+            )}
         </>
     );
 };

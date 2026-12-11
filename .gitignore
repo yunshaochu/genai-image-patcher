@@ -16,6 +16,7 @@ dist-ssr
 server/model/
 server/fonts/
 server/__pycache__/
+server/.venv/
 *.pyc
 
 # Editor directories and files
