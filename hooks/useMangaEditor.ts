@@ -1783,15 +1783,23 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       // 与翻译调用**并行**跑 —— 它只读 ROI 像素、不碰标注图，两边互不影响。
       // runWithConcurrency 永不 reject，判不出来（后端离线 / 老后端不认 dry_run）
       // 的框就只是不在结果里，调用方按「判不出来 → 照常擦除嵌字」处理。
+      // FLUX / 混合一律整块擦除、从不按这条判据冻结，本地引擎也只在「AI 判冻结」开关
+      // 打开时才会冻（见下方 freezeOnComplex）。其余情况这一趟只剩「给冻结框量实测
+      // 底色」一个用途，而那个在点「实测底色平铺」时会现量（见 fillFrozenInImage）——
+      // 所以整趟都不发，一页几十个框就省下几十次 /erase 往返。
+      const skipAssess = !(configRef.current.enableAiFreezeJudge
+        && configRef.current.eraseEngine === 'local');
       const assessPromise = runWithConcurrency(targets, 4, async (r: Region) => ({
         id: r.id,
-        result: await assessRegionErase(imageEl, r, {
-          imgW: imageEl.naturalWidth,
-          imgH: imageEl.naturalHeight,
-          contextBubbles: getContextBubbles(img),
-          pythonBackendUrl: configRef.current.pythonBackendUrl,
-          useTextMask: !!configRef.current.detectionTextMask,
-        }),
+        result: skipAssess
+          ? null
+          : await assessRegionErase(imageEl, r, {
+            imgW: imageEl.naturalWidth,
+            imgH: imageEl.naturalHeight,
+            contextBubbles: getContextBubbles(img),
+            pythonBackendUrl: configRef.current.pythonBackendUrl,
+            useTextMask: !!configRef.current.detectionTextMask,
+          }),
       }), signal);
 
       const { results, terms } = await translateEditorRegions(imageEl, targets, configRef.current, signal, erasedPage);
