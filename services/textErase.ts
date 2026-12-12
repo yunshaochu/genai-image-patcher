@@ -98,7 +98,21 @@ interface EraseOptions {
    * 原图、自己把字擦掉）。仅 `engine === 'flux'` 有效。
    */
   noMask?: boolean;
+  /**
+   * FLUX 画布边长（见 AppConfig.fluxCanvas / FLUX_CANVAS_TIERS）。省略 = 512。
+   * 仅 `engine === 'flux'` 有效；后端会按 16 的倍数取整并夹在 256~2048 之间。
+   * 超时跟着档位放大（见 fluxTimeoutMs）。
+   */
+  canvas?: number;
 }
+
+/**
+ * FLUX 这一路的超时。默认档 512 给 180s（实测 5.5s/框，留足首次加载模型的余量）；
+ * 画布越大越慢，按边长线性放大并封顶 10 分钟。勾了「无 CUDA 时仍用 CPU 跑」直接
+ * 10 分钟（CPU 实测 236s/框，180s 必超时）。
+ */
+export const fluxTimeoutMs = (canvas = 512, allowCpu = false): number =>
+  allowCpu ? 600000 : Math.min(600000, Math.round(180000 * Math.max(1, canvas / 512)));
 
 const DEFAULT_TOLERANCE = 40;
 const DEFAULT_DILATE = 5;
@@ -208,6 +222,9 @@ export const eraseTextInCanvasViaBackend = async (
   if (options.noMask) form.append('no_mask', '1');
   if (options.wantInk) form.append('want_ink', '1');
   if (options.engine === 'flux') form.append('engine', 'flux');
+  if (options.engine === 'flux' && options.canvas) {
+    form.append('flux_canvas', String(options.canvas));
+  }
   // 头铁开关：没它时后端在没有 CUDA 的机器上直接 503（见 server/app.py）。
   if (options.engine === 'flux' && options.allowCpu) form.append('allow_cpu', '1');
   // 显式「只为取色」：只有这种请求允许后端在没有掩码时自己跑 CTD（2.4s/次）。
@@ -340,7 +357,7 @@ export const eraseTextInCanvasAuto = async (
     const res = await eraseTextInCanvasViaBackend(
       canvas, backendBaseUrl, kind, options,
       options.engine === 'flux'
-        ? (options.allowCpu ? 600000 : 180000)
+        ? fluxTimeoutMs(options.canvas, options.allowCpu)
         : 20000
     );
     if (res.ok) return res;

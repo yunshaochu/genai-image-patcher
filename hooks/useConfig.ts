@@ -1,7 +1,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import { AppConfig, RedrawIntent } from '../types';
+import { AppConfig, RedrawIntent, FLUX_CANVAS_TIERS } from '../types';
 import { EDITOR_FONTS } from '../services/fontService';
 
 const CONFIG_STORAGE_KEY = 'genai_patcher_config_v3';
@@ -160,6 +160,8 @@ const DEFAULT_CONFIG: AppConfig = {
   eraseEngine: 'local',
   // 无 CUDA 时默认让后端直接拒绝 FLUX（CPU 实测 236s/框），头铁用户自己勾开。
   fluxAllowCpu: false,
+  // FLUX 画布默认 512（实测 5.5s/框、峰值 3.24 GiB）；档位见 FLUX_CANVAS_TIERS。
+  fluxCanvas: 512,
   // 整页擦除默认关（行为变化大：点一个框 = 全页文字都擦）。只对 FLUX 生效。
   eraseWholePage: false,
   
@@ -189,6 +191,8 @@ const DEFAULT_CONFIG: AppConfig = {
   glossaryAutoUnify: true,
   glossaryAutoAiSelect: false,
 
+  /** AI 判冻结默认关：不打开就不因为「本地擦不干净」冻结任何框（技术性冻结照旧）。 */
+  enableAiFreezeJudge: false,
   /** 擦除判定默认关：翻译端点不一定收得下两张图，预擦除也要多花几秒。 */
   enableEraseJudgedFreeze: false,
   /** 子开关也默认关 = 拟声词/语气词照旧一律冻结（与不开擦除判定时一致）。 */
@@ -340,6 +344,11 @@ export function useConfig() {
             migratedConfig.eraseWholePage = false;
         }
 
+        // FLUX 画布档位：存量配置里没有这个键（功能未发布过）或值不在档位表里 → 512
+        if (!(FLUX_CANVAS_TIERS as readonly number[]).includes(migratedConfig.fluxCanvas)) {
+            migratedConfig.fluxCanvas = 512;
+        }
+
         // Ensure translation prompt cache slots exist
         if (typeof migratedConfig.translationPromptNoContext === 'undefined') {
             migratedConfig.translationPromptNoContext = '';
@@ -414,6 +423,12 @@ export function useConfig() {
         // Ensure retry diagnostics toggle exists
         if (typeof migratedConfig.showRetryDiagnostics === 'undefined') {
             migratedConfig.showRetryDiagnostics = false;
+        }
+
+        // AI 判冻结：存量配置没有这个键 → 一律关。冻结是「这一格交给 AI 重绘」的决定，
+        // 不该替用户拍板；技术性冻结（AI 已画字 / AI 重绘气泡）不受它影响。
+        if (typeof migratedConfig.enableAiFreezeJudge === 'undefined') {
+            migratedConfig.enableAiFreezeJudge = false;
         }
 
         // 擦除判定（翻译时）：新功能，存量会话一律关 —— 开关打开会让翻译多发一张图、

@@ -135,6 +135,11 @@ def erase_roi(bgr_roi, mask, steps=4, dilate=17, canvas=512, seed=0):
     模型始终以原图 latent 为条件（见 flux_inpaint_pipeline.py 的
     `latents = (1 - latent_mask) * 原图 + latent_mask * 模型输出`），所以它看得见
     原图、自己把字擦掉 —— 「整页擦除」走的就是这条路。
+
+    canvas = 送进 pipeline 的正方形边长（档位见前端 FLUX_CANVAS_TIERS，默认 512）：
+    输入先缩进这个尺寸（只缩不放）再补边成方形，跑完缩放回原尺寸。画布比输入小
+    时结果会发软，所以大图值得调高档位；代价是耗时与显存按面积涨。取值按 16 的倍数
+    取整并夹在 256~2048 之间。
     """
     import torch
     with _lock:
@@ -156,8 +161,9 @@ def erase_roi(bgr_roi, mask, steps=4, dilate=17, canvas=512, seed=0):
                 m = cv2.dilate(m, cv2.getStructuringElement(
                     cv2.MORPH_ELLIPSE, (dilate, dilate)))
 
-        # 画布必须是 16 的倍数（vae_scale_factor * 2）
-        canvas = max(64, (int(canvas) // 16) * 16)
+        # 画布必须是 16 的倍数（vae_scale_factor * 2），并夹在 256~2048 之间。
+        # 512 是默认档（实测 5.5s/框、峰值 3.24 GiB）；越大越清晰、越慢、越吃显存。
+        canvas = min(2048, max(256, (int(canvas) // 16) * 16))
 
         t0 = time.time()
         sq_img, ih, iw = _to_square(bgr_roi, canvas)
@@ -166,10 +172,20 @@ def erase_roi(bgr_roi, mask, steps=4, dilate=17, canvas=512, seed=0):
         else:
             sq_mask, _, _ = _to_square(m, canvas)
 
-        out = pipe(image=sq_img, mask=sq_mask, prompt_embeds=_prompt_embeds,
-                   height=canvas, width=canvas, num_inference_steps=int(steps),
-                   guidance_scale=1.0, return_dict=False, output_type='numpy',
-                   generator=torch.Generator(device=_device).manual_seed(int(seed)))
+        try:
+            out = pipe(image=sq_img, mask=sq_mask, prompt_embeds=_prompt_embeds,
+                       height=canvas, width=canvas, num_inference_steps=int(steps),
+                       guidance_scale=1.0, return_dict=False, output_type='numpy',
+                       generator=torch.Generator(device=_device).manual_seed(int(seed)))
+        except RuntimeError as e:
+            # 画布调大之后最常见的就是显存不够 —— 给一句人话，别让人对着一屏
+            # CUDA 堆栈猜。
+            if 'out of memory' not in str(e).lower():
+                raise
+            torch.cuda.empty_cache()
+            raise RuntimeError(
+                f'显存不足：FLUX 画布 {canvas} 需要更多显存，'
+                f'请把「FLUX 画布」调小一档再试') from e
         gen = out[0] if isinstance(out, tuple) else out
         gen = np.asarray(gen)
         if gen.ndim == 4:

@@ -533,6 +533,8 @@ def erase():
       - allow_cpu: 仅 engine=flux 时生效。没有 CUDA 时后端默认直接 503；带上它
         才允许落到 CPU（实测 236s/框），前端同时会把这一路的超时放到 10 分钟
       - flux_steps / flux_dilate: 仅 engine=flux 时生效，默认 4 / 17
+      - flux_canvas: 仅 engine=flux 时生效，默认 512。FLUX 画布边长（256~2048，
+        按 16 取整）：越大越清晰、越慢、越吃显存
 
     返回：image/png 二进制（与原图同尺寸）；失败返回 JSON {success:false,error}
 
@@ -615,6 +617,13 @@ def erase():
 
         engine = request.form.get('engine', 'local')
 
+        # FLUX 画布档位（见 flux_erase.erase_roi）：前端发 flux_canvas，默认 512。
+        # 越大越清晰、越慢、越吃显存；后端会夹到 256~2048 并按 16 的倍数取整。
+        try:
+            flux_canvas = int(request.form.get('flux_canvas', 512) or 512)
+        except ValueError:
+            flux_canvas = 512
+
         # 整块擦除（FLUX 那一路恒定如此）：前端发来的 mask 是整格白，
         # 只能圈「擦哪儿」，绝不能当取色域 —— 整格里大半是底色，量出来的「墨色」
         # 就是底色（白底黑字会量出白字，嵌上去直接看不见）。取色只认 ink_mask
@@ -649,9 +658,11 @@ def erase():
                     out, elapsed = flux_erase.erase_roi(
                         img, None,
                         steps=int(request.form.get('flux_steps', 4)),
-                        dilate=int(request.form.get('flux_dilate', 17)))
+                        dilate=int(request.form.get('flux_dilate', 17)),
+                        canvas=flux_canvas)
                     print(f'[flux] erased page (no mask) '
-                          f'{img.shape[1]}x{img.shape[0]} in {elapsed:.0f}ms')
+                          f'{img.shape[1]}x{img.shape[0]} @canvas{flux_canvas} '
+                          f'in {elapsed:.0f}ms')
                     stats = None
                 else:
                     m = detect_text_mask(img, kind, text_mask=text_mask)
@@ -665,9 +676,10 @@ def erase():
                         out, elapsed = flux_erase.erase_roi(
                             img, m.astype(np.uint8) * 255,
                             steps=int(request.form.get('flux_steps', 4)),
-                            dilate=int(request.form.get('flux_dilate', 17)))
+                            dilate=int(request.form.get('flux_dilate', 17)),
+                            canvas=flux_canvas)
                         print(f'[flux] erased ROI {img.shape[1]}x{img.shape[0]} '
-                              f'in {elapsed:.0f}ms')
+                              f'@canvas{flux_canvas} in {elapsed:.0f}ms')
                         stats = None
                         if measured is not None:
                             total = int(m.sum())

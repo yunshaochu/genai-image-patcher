@@ -267,7 +267,8 @@ const leftoverComponents = (
 /** 撤销栈里的一笔：记下被改动框的旧值与本笔自动补出来的框。 */
 interface ManualStrokeEntry {
   imageId: string;
-  prev: Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean }>;
+  /** `frozenText` = 这一笔之前该框冻结着的译文（涂到冻结框 = 解冻，撤销时退回冻结区）。 */
+  prev: Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean; frozenText?: string }>;
   createdIds: string[];
   touchedIds: string[];
 }
@@ -638,7 +639,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     const img = getImage(imageId);
     const url = configRef.current.pythonBackendUrl;
     if (!img || !url) return null;
-    const wantKey = pageEraseKey(imageId, img.appliedAsOriginal, img.previewUrl);
+    const wantKey = pageEraseKey(imageId, img.appliedAsOriginal, img.previewUrl, configRef.current.fluxCanvas ?? 512);
     const cached = pageErasedRef.current.get(imageId);
     if (cached && cached.key === wantKey) return cached;
     const inflight = pageRunRef.current.get(imageId);
@@ -657,6 +658,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
           previewUrl: img.previewUrl,
           pythonBackendUrl: url,
           allowCpu: configRef.current.fluxAllowCpu,
+          fluxCanvas: configRef.current.fluxCanvas ?? 512,
         });
         // 期间这一页被作废过（重新擦除 / 撤回擦除后再点擦除）：这份结果一律不写
         // 缓存，下一次擦除会重跑整页（调用方照常拿它合成这一格）。
@@ -818,6 +820,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         configRef.current.fluxAllowCpu,
         {
           onEraseState: (state) => { if (state === 'start') markErasing(regionId); },
+          fluxCanvas: configRef.current.fluxCanvas ?? 512,
           ensurePageBase: (opts?.pageBase ?? pageModeActive()) && !region.aiBubbleBase
             ? async () => {
               const page = await ensurePageErased(imageId);
@@ -1420,19 +1423,26 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       affected.push({ region: r, box });
     }
 
-    const prev = new Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean }>();
+    const prev = new Map<string, { mask?: RegionTextMask; rev?: number; erased?: boolean; frozenText?: string }>();
     const touched: { id: string; next: Region }[] = [];
     for (const { region } of affected) {
       prev.set(region.id, {
         mask: region.manualEraseMask,
         rev: region.manualEraseRev,
         erased: region.editorErased,
+        // 冻结的框被涂到 = 解冻，撤销这一笔时要把译文退回冻结区（见 runManualUndo）。
+        frozenText: region.editorFrozenText?.trim() ? region.editorFrozenText : undefined,
       });
       const mask = await mergeManualMask(imgW, imgH, region.manualEraseMask, stroke);
       touched.push({
         id: region.id,
         next: {
           ...region,
+          // 冻结的框被涂到 = 解冻：译文回到 editorText（否则会留下「冻结 + 已擦除」——
+          // 画面擦了、译文却还压在冻结区）。与单框「擦除」按钮、批量「擦除」同一规则。
+          ...(region.editorFrozenText?.trim()
+            ? { editorText: region.editorFrozenText, editorFrozenText: undefined }
+            : {}),
           editorErased: true,
           manualEraseMask: mask,
           manualEraseRev: (region.manualEraseRev ?? 0) + 1,
@@ -1539,6 +1549,10 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
           manualEraseMask: p.mask,
           manualEraseRev: p.rev,
           editorErased: p.erased,
+          // 这一笔把冻结框解冻了 → 撤销时把译文退回冻结区（没冻过的框一个字都不碰）。
+          ...(p.frozenText !== undefined
+            ? { editorText: undefined, editorFrozenText: p.frozenText }
+            : {}),
         });
       }
     }
@@ -1753,6 +1767,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
               useTextMask: !!configRef.current.detectionTextMask,
               engine: configRef.current.eraseEngine,
               allowCpu: configRef.current.fluxAllowCpu,
+              fluxCanvas: configRef.current.fluxCanvas ?? 512,
               signal,
             });
           }
@@ -1839,7 +1854,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         // AI「翻译」意图已经把这格的中文画进图了：译文一律 held back（冻结），
         // 绝不重新排版 —— 否则会和图上的 AI 文字重叠。
         const isAiTranslated = intentOf(r) === 'translate' && r.status === 'completed' && !r.editorComposited;
-        // 冻结判定（默认策略 = 「本地擦不干净就冻结」，**不分气泡内外**）：
+        // 冻结判定（**开关打开时**的策略 = 「本地擦不干净就冻结」，不分气泡内外；
+        // 开关默认关，见 AppConfig.enableAiFreezeJudge）：
         //  - 技术性必须冻结：AI 已经把中文画进图里（isAiTranslated）/ 底图是 AI
         //    重绘的气泡（aiBubbleBase）—— 再排一遍字会重影；
         //  - 其余只看**本地判据**：dry-run 判成 complex（本地擦除预计擦不干净）→
@@ -1853,7 +1869,10 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         //  混合会把复杂框路由给它 —— 再按「本地擦不干净」把它们冻掉，等于 FLUX 永远
         //  碰不到它最擅长的那批框。技术性冻结照旧。
         const assessment = assessments.get(r.id);
-        const freezeOnComplex = configRef.current.eraseEngine === 'local';
+        // 「AI 判冻结」总开关（AppConfig.enableAiFreezeJudge，默认关）：关着就不判据冻结，
+        // 一律擦除嵌字；技术性冻结照旧。
+        const freezeOnComplex = !!configRef.current.enableAiFreezeJudge
+          && configRef.current.eraseEngine === 'local';
         const localComplex = freezeOnComplex && assessment?.verdict === 'complex';
         if (localComplex || r.aiBubbleBase || isAiTranslated) {
           // aiBubbleBase forces the frozen landing even when the AI would

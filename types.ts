@@ -567,6 +567,15 @@ export const TRANSLATION_REASONING_LABEL_KEYS: Record<
   high: 'reasoningHigh',
 };
 
+/**
+ * 「FLUX 画布」可选档位（AppConfig.fluxCanvas），单位 px。
+ *
+ * 模型固定在正方形画布上跑，输入先缩到画布内（只缩不放）再反射补边 —— 画布越大
+ * 降采样越少、越清晰，耗时与显存按面积涨。256 比默认档快但更糊；1024 以上才是
+ * 真正少降采样。后端还会按 16 的倍数取整并夹在 256~2048 之间。
+ */
+export const FLUX_CANVAS_TIERS = [256, 384, 512, 768, 1024, 1536, 2048] as const;
+
 export interface AppConfig {
   prompt: string;
   /** 默认重绘场景：所有**没有单独改过**的切片（region / 全图模式下的图片）
@@ -725,6 +734,16 @@ export interface AppConfig {
    *  一页 10 框约 40 分钟，峰值约 4.3GB 系统内存（8GB 内存的机器可能换页）。 */
   fluxAllowCpu: boolean;
 
+  /** FLUX 画布边长（默认 512，**只在 eraseEngine === 'flux' 时生效**）。
+   *
+   *  模型固定在「正方形画布」上跑：输入先缩到画布内（只缩不放）再反射补边，跑完
+   *  裁掉补边缩放回原尺寸。所以画布越大 = 降采样越少 = 越清晰，但耗时与显存按面积
+   *  涨（512 实测 5.5s/框、峰值 3.24 GiB）。
+   *
+   *  可选档位见 FLUX_CANVAS_TIERS（256~2048）。**照进擦除缓存键** —— 换档必须
+   *  重新擦一遍，否则会拿旧档的结果冒充新档的。 */
+  fluxCanvas: number;
+
   /** 「整页擦除」—— 默认关，**只在 eraseEngine === 'flux' 时生效**。
    *
    *  开着时**右侧面板的「擦除本页 / 重新擦除」**不再一框一个 `/erase`，而是把**整张
@@ -767,6 +786,19 @@ export interface AppConfig {
    *  关闭 = 所有区域统一用全局 editorFontFamily。只影响编辑器嵌字，
    *  AI 重绘模式由模型自己画字，不受此开关影响。 */
   enableFontAutoDetect: boolean;
+  /** AI 翻译时是否自动判冻结 —— 默认关。
+   *
+   *  关着（默认）：翻译结果一律擦除原文 + 嵌字，**不因为「本地擦不干净」冻结任何框**。
+   *  打开：恢复旧行为 —— 后端 dry-run 判成 complex（本地擦除预计擦不干净）的框不嵌字，
+   *  译文留在冻结区（editorFrozenText），等 AI 重绘或手动解冻。只有「本地」引擎会判
+   *  （FLUX / 混合专治复杂背景，见 useMangaEditor 的落库分支）。
+   *
+   *  只管**判据冻结**。两种技术性冻结不受它影响、照旧生效：AI 已经把中文画进图里的框
+   *  （再排一遍会重影）、底图是 AI 重绘气泡的框。
+   *
+   *  与 enableEraseJudgedFreeze 无关：那个开关只控制发不发第二张「擦除对照」图；模型
+   *  回传的 freeze 字段目前根本不参与落库。 */
+  enableAiFreezeJudge: boolean;
   /** 擦除判定（翻译时）—— 默认关。
    *
    *  打开后，整页翻译会先把这一批框的原文擦一遍，把「擦除后的整页」作为**第二张

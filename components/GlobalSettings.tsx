@@ -763,6 +763,20 @@ const GlobalSettings: React.FC<GlobalSettingsProps> = ({
                                         </div>
                                     )}
 
+                                    {/* AI 判冻结：关着（默认）就不因为「本地擦不干净」冻结任何框，
+                                        一律擦除嵌字；技术性冻结（AI 已画字 / AI 重绘气泡）照旧。 */}
+                                    <SubRow
+                                        title={t(lang, 'aiFreezeJudge')}
+                                        help={t(lang, 'aiFreezeJudgeDesc')}
+                                        control={
+                                            <Toggle
+                                                size="sm"
+                                                checked={config.enableAiFreezeJudge}
+                                                onChange={(enabled) => updateConfig('enableAiFreezeJudge', enabled)}
+                                            />
+                                        }
+                                    />
+
                                     {/* 重绘标记：冻结的框之后交给 AI 重绘时该跑哪个场景。
                                         同样只在总开关打开时露出子开关（值都留着，不会
                                         因为隐藏而被重置）。 */}

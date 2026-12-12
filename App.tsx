@@ -1149,13 +1149,26 @@ export default function App() {
   // 撤回擦除照旧对整个选区生效（不然想撤都撤不掉）。
   const editorOnBatchSetErased = useCallback((erased: boolean) => {
       if (!selectedImage || selectedRegionIds.length === 0) return;
+      const imageId = selectedImage.id;
       const bubbleOnly = erased && !!config.eraseOnlyInsideBubble;
+      // 冻结的框批量「擦除」= 逐框解冻（与单框按钮同一条路：译文回到 editorText、
+      // 原文重新擦一遍）。updateEditorRegions 只会写 editorErased、碰不到
+      // editorFrozenText —— 不拆出来就会留下一批「冻结 + 已擦除」。
+      const frozenIds = erased
+          ? selectedImage.regions
+              .filter(r => selectedRegionIds.includes(r.id)
+                  && !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase
+                  && !!r.editorFrozenText?.trim()
+                  && (!bubbleOnly || r.detectedClass === 'text_bubble'))
+              .map(r => r.id)
+          : [];
       updateEditorRegions(
-          selectedImage.id,
+          imageId,
           selectedRegionIds,
           (region) => {
               if (erased) {
                   if (region.aiErasedBase || region.editorErased) return null;
+                  if (frozenIds.includes(region.id)) return null;
                   if (bubbleOnly && region.detectedClass !== 'text_bubble') return null;
               } else if (!region.editorErased) {
                   return null;
@@ -1164,7 +1177,12 @@ export default function App() {
           },
           { debounceMs: DISCRETE_RECOMPOSITE_DEBOUNCE_MS }
       );
-  }, [selectedImage, selectedRegionIds, config.eraseOnlyInsideBubble, updateEditorRegions]);
+      if (frozenIds.length > 0) {
+          void (async () => {
+              for (const id of frozenIds) await unfreezeTranslation(imageId, id);
+          })();
+      }
+  }, [selectedImage, selectedRegionIds, config.eraseOnlyInsideBubble, updateEditorRegions, unfreezeTranslation]);
 
   // 批量冻结 / 解冻：逐框调用现成的单框路径 —— 各自会重新读一次当前状态，
   // 且自带 AI 独占 / 空文字的守卫；顺序执行，避免同一张图并发重合成。

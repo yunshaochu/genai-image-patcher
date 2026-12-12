@@ -1933,7 +1933,25 @@ const EditorDock: React.FC<EditorDockProps> = ({
 
         {/* Erase toggle */}
         <button
-          onClick={() => onUpdateRegion(region.id, { editorErased: !region.editorErased }, { debounceMs: DISCRETE_RECOMPOSITE_DEBOUNCE_MS })}
+          onClick={() => {
+            if (!region.editorErased) {
+              // 冻结的框点「擦除」= 解冻：译文回到 editorText、原文重新擦掉（走 onUnfreeze，
+              // 与「解除冻结」同一条路）。只置 editorErased 会留下「冻结 + 已擦除」——
+              // 画面擦了、译文却还压在冻结区，状态再也回不到「已嵌字」。
+              if (region.editorFrozenText?.trim()) {
+                onUnfreeze(region.id);
+              } else {
+                onUpdateRegion(region.id, { editorErased: true }, { debounceMs: DISCRETE_RECOMPOSITE_DEBOUNCE_MS });
+              }
+            } else if (region.editorText?.trim()) {
+              // 撤回擦除 = 这一格回到原图：有译文就一并转冻结（走 onFreeze：译文撤出
+              // 画面、擦除 / 涂白一起撤掉、擦除缓存丢弃），画面上不留译文。没译文
+              // （只擦过、还没翻译）才单纯把擦除撤掉 —— 没字可冻。
+              onFreeze(region.id);
+            } else {
+              onUpdateRegion(region.id, { editorErased: false }, { debounceMs: DISCRETE_RECOMPOSITE_DEBOUNCE_MS });
+            }
+          }}
           // aiErasedBase = 本框贴图就是 AI「擦除」产出的干净底图：编辑器不许再擦
           // （AI 产物绝对优先），按钮直接锁掉。擦除请求在飞时同样锁住：这时状态
           // 还是「擦除中」，再点只会把快照搅乱。

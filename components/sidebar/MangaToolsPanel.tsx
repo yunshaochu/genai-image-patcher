@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AppConfig, DETECTION_CONFIDENCE_FLOOR } from '../../types';
+import { AppConfig, DETECTION_CONFIDENCE_FLOOR, FLUX_CANVAS_TIERS } from '../../types';
 import { t } from '../../services/translations';
 import { HelpTip } from './HelpTip';
 
@@ -263,6 +263,22 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                     {config.eraseEngine !== 'local' && (
                         <>
                             <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
+                            {/* FLUX 画布档位：画布越大越清晰，也越慢越吃显存（见 FLUX_CANVAS_TIERS） */}
+                            <div className="flex items-center justify-between gap-2 mt-1.5">
+                                <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                                    <span className="truncate">{t(lang, 'eraseEngineFluxCanvas')}</span>
+                                    <HelpTip text={t(lang, 'eraseEngineFluxCanvasDesc')} />
+                                </span>
+                                <select
+                                    value={config.fluxCanvas ?? 512}
+                                    onChange={(e) => onChange('fluxCanvas', Number(e.target.value))}
+                                    className="p-1 text-[10px] border border-skin-border rounded-lg bg-skin-surface text-skin-text shrink-0 focus:border-skin-primary focus:ring-1 focus:ring-skin-primary/50"
+                                >
+                                    {FLUX_CANVAS_TIERS.map((tier) => (
+                                        <option key={tier} value={tier}>{tier}px</option>
+                                    ))}
+                                </select>
+                            </div>
                             {/* 头铁开关：默认关着时，没有 CUDA 的机器上后端直接 503 */}
                             <label className="flex items-start gap-1.5 mt-1.5 cursor-pointer">
                                 <input
