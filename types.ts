@@ -342,10 +342,6 @@ export interface Region {
   /** dry-run 顺手量到的底色（'#rrggbb'）—— 冻结框批量「实测底色平铺」直接用它，
    *  不必为了一个颜色再跑一次擦除。 */
   eraseBgColor?: string;
-  /** 本框的冻结是「擦除成功后自动冻结」这个功能干的（AppConfig.freezeErasedBoxes）。
-   *  关掉那个开关时据此还原成「编辑器擦除」：把译文填回去、按擦除结果重新排版。
-   *  手动冻结 / AI 冻结都不打这个标记，所以不会被误还原。 */
-  editorFrozenByErase?: boolean;
   /** LEGACY: set when a completed AI-redrawn bubble fully contains this text
    *  region (the bubble's patch already wiped the original text, so the
    *  region's base is clean). Bubble-outline redraw has been removed, so no
@@ -701,22 +697,6 @@ export interface AppConfig {
    *  判定只看检测类别，不做几何推断（手画框没有 detectedClass，按「气泡外」处理）。 */
   eraseOnlyInsideBubble: boolean;
 
-  /** 「擦除成功后自动冻结」—— 默认关。
-   *
-   *  打开后，**编辑器擦除**（单框「擦除原文」/ 批量擦除 / 重新擦除，都是本地泛洪，
-   *  不含 AI 重绘的「擦除」产物）一旦落地，这一格的译文就搬进 editorFrozenText：
-   *  画面上只留擦干净的底图，译文挂在冻结区等 AI 重绘去画中文 —— 本地擦除在气泡里
-   *  效果很好，但本地嵌字往往还原不了原本的观感，交给 AI 重绘更合适。
-   *
-   *  没有已经排上的译文的框不处理：没有可冻结的东西，擦除结果原样保留。
-   *
-   *  关掉时（App 侧的 syncEraseFreeze）把本功能冻结过的框还原成「编辑器擦除」——
-   *  但只限没有 AI 重绘占位的：AI 重绘的擦除 / 翻译 / 自定义产物优先级都高于编辑器
-   *  擦除，那些框保持冻结，交给重绘管线。
-   *
-   *  批量与「所有」的范围跟 作用范围（当前图片 / 所有图片）一致。 */
-  freezeErasedBoxes: boolean;
-
   /** 擦除引擎：'local'（默认）= 后端 flood fill 洞检测 + OpenCV inpaint，5–30ms；
    *  'flux' = FLUX.2 klein 4B（4 步，实测 5.5s/框、峰值 3.24 GiB 显存）。
    *
@@ -745,20 +725,26 @@ export interface AppConfig {
    *  一页 10 框约 40 分钟，峰值约 4.3GB 系统内存（8GB 内存的机器可能换页）。 */
   fluxAllowCpu: boolean;
 
-  /** 「整块擦除」—— 默认开，**只对 FLUX 引擎生效**（本地引擎永远走掩码）。
+  /** 「整页擦除」—— 默认关，**只在 eraseEngine === 'flux' 时生效**。
    *
-   *  开着时「擦哪儿」不再由泛洪洞检测 / CTD 掩码 / 手动涂抹圈定，而是**整格**
-   *  （框 bbox 内的全部像素）都算要擦：不可能漏字（掩码漏掉的注音、残笔一律被
-   *  重画）。实测对 FLUX 远好于掩码。
+   *  开着时**右侧面板的「擦除本页 / 重新擦除」**不再一框一个 `/erase`，而是把**整张
+   *  图**交给 FLUX 擦一遍（**不传掩码** = 整张输入都交给模型重画，模型仍以原图为
+   *  条件，所以它自己把字擦掉），结果按页缓存；每一格的擦除底图从整页结果里裁，
+   *  **框外保留原图**。一页只跑一次，之后任何框要擦都命中缓存。
    *
-   *  代价：框内的一切非文字内容也一起没了 —— 整格交给模型重画（耗时不变，仍是
-   *  固定 512 画布），框内的网点 / 插画 / 描边会被换成模型幻觉，大框还会因降采样
-   *  整体发软。框画得越紧越划算：检测框紧贴文字时框里只有字和底色，整块擦反而更
-   *  稳；框画得松（人工框 / 大气泡）就成片损失。
+   *  框内面板的单框「擦除原文」、多选批量擦除、解冻**不整页**：只擦选中的框。
    *
-   *  本地引擎不跟这一档：它在渐变 / 网点 / 画面上会整格糊成一片（TELEA 从框边往
-   *  里抹），所以 eraseEngine === 'local' 时这个开关完全不生效。 */
-  eraseWholeBox: boolean;
+   *  整页结果回来后，本页所有可擦的框（非 AI 独占 / 非 AI 擦除底图 / 非 AI 重绘
+   *  气泡 / 非冻结）都换成整页结果 —— 所以「擦除本页」= 全页文字都被擦掉。
+   *  整页模式不看手动掩码，涂抹擦除被忽略。
+   *
+   *  喂法固定为「整页缩放」：整页缩到 512 一次跑完（实测约 5 秒/页），代价是框内
+   *  是放大回来的，会发软。
+   *
+   *  整页结果只在内存，不落盘：刷新页面后第一次擦除要重跑整页。**「重新擦除」会
+   *  丢掉这一页的缓存重跑**（见 useMangaEditor 的 invalidatePageErased）；其它重合成
+   *  （改字 / 换字号 / 拖框）一律复用缓存。 */
+  eraseWholePage: boolean;
 
   // Logic Switch
   useFullImageMasking: boolean; // Send full image with non-selected areas masked white

@@ -156,15 +156,12 @@ const DEFAULT_CONFIG: AppConfig = {
   editorAutoTextColor: false, // 擦除时量出的原文墨色是否直接用于嵌字
   // 默认关 = 批量擦除 / 重新擦除对所有选中的框生效（与历史行为一致）。
   eraseOnlyInsideBubble: false,
-  // 擦除成功后不自动冻结：擦完还留在编辑器里，是历史行为（嵌字由编辑器继续做）。
-  freezeErasedBoxes: false,
   // 擦除引擎默认走本地（5–30ms）；FLUX 只在用户显式选择时才用（5.5s/框）。
   eraseEngine: 'local',
   // 无 CUDA 时默认让后端直接拒绝 FLUX（CPU 实测 236s/框），头铁用户自己勾开。
   fluxAllowCpu: false,
-  // 整块擦除默认开：实测对 FLUX 远好于掩码（掩码漏掉的字一律被重画）。只对 FLUX
-  // 生效 —— 本地引擎在渐变 / 网点 / 画面上会整格糊掉，所以它永远走掩码。
-  eraseWholeBox: true,
+  // 整页擦除默认关（行为变化大：点一个框 = 全页文字都擦）。只对 FLUX 生效。
+  eraseWholePage: false,
   
   // New Logic Toggle
   useFullImageMasking: false,
@@ -338,9 +335,9 @@ export function useConfig() {
             migratedConfig.fluxAllowCpu = false;
         }
 
-        // 整块擦除：存量配置里没有这个键（功能未发布过），一律按默认开处理
-        if (typeof migratedConfig.eraseWholeBox !== 'boolean') {
-            migratedConfig.eraseWholeBox = true;
+        // 整页擦除：存量配置一律关闭（行为变化大，用户必须显式打开）
+        if (typeof migratedConfig.eraseWholePage !== 'boolean') {
+            migratedConfig.eraseWholePage = false;
         }
 
         // Ensure translation prompt cache slots exist

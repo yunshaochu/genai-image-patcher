@@ -517,9 +517,11 @@ def erase():
         裁剪图一致（前端用同一坐标裁图和掩码）。后端把它与洞检测结果取并集：
         洞检测保细微处（省略号、小注音），掩码保彩色字/极性难例
       - ink_mask: 可选，**只用于取色**的同一份掩码（形状同上），绝不参与擦除
-      - full_box: 可选，声明 mask 是「整块擦除」用的整格掩码（前端把框 bbox 整块
-        涂白）。它只圈「擦哪儿」，不当取色域 —— 整格里大半是底色，量出来的墨色
-        就是底色。取色只认 ink_mask；没带就量不到墨色
+      - full_box: 可选，声明 mask 是 FLUX「整块擦除」用的整格掩码（前端把框 bbox
+        整块涂白）。它只圈「擦哪儿」，不当取色域 —— 整格里大半是底色，量出来的
+        墨色就是底色。取色只认 ink_mask；没带就量不到墨色
+      - no_mask: 可选，仅 engine=flux。「整页擦除」：不传掩码，整张输入都交给模型
+        重画（见 flux_erase.erase_roi），不跑泛洪洞检测、不量墨色
       - want_ink: 可选，希望顺带返回实测墨色（有掩码时才有得量）
       - measure_only: 可选，显式声明「这次只为取色」。**只有带它时**后端才会在
         没有掩码的情况下自己跑 comic-text-detector（2.4s/次），普通擦除请求永远
@@ -613,7 +615,7 @@ def erase():
 
         engine = request.form.get('engine', 'local')
 
-        # 「整块擦除」（见 AppConfig.eraseWholeBox）：前端发来的 mask 是整格白，
+        # 整块擦除（FLUX 那一路恒定如此）：前端发来的 mask 是整格白，
         # 只能圈「擦哪儿」，绝不能当取色域 —— 整格里大半是底色，量出来的「墨色」
         # 就是底色（白底黑字会量出白字，嵌上去直接看不见）。取色只认 ink_mask
         # （CTD 模型掩码）；没带就塞一张全零掩码，让本地 / FLUX 两处取色逻辑都
@@ -640,27 +642,39 @@ def erase():
             # 泛洪 + 洞检测给出（或直接用 CTD 模型掩码），FLUX 只负责"把掩码里
             # 的内容重画成周围的样子"，所以两者的"擦哪儿"定义完全一致。
             try:
-                m = detect_text_mask(img, kind, text_mask=text_mask)
-                if not m.any():
-                    out, stats = img, None
-                else:
-                    # 取色要在擦除之前量（inpaint 之后笔画像素就没了）。FLUX 路径
-                    # 也走同一份 measure_ink_color，切引擎不丢「自动取色」。
-                    measured = measure_ink_color(img, ink_mask if ink_mask is not None
-                                                 else text_mask)
+                if request.form.get('no_mask') in ('1', 'true', 'yes'):
+                    # 「整页擦除」：不传掩码，整张输入都交给模型重画（见
+                    # flux_erase.erase_roi）。跳过 detect_text_mask（整页泛洪很慢，
+                    # 而且洞检测的结果也不是全白）与取色（没有文字掩码可量）。
                     out, elapsed = flux_erase.erase_roi(
-                        img, m.astype(np.uint8) * 255,
+                        img, None,
                         steps=int(request.form.get('flux_steps', 4)),
                         dilate=int(request.form.get('flux_dilate', 17)))
-                    print(f'[flux] erased ROI {img.shape[1]}x{img.shape[0]} '
-                          f'in {elapsed:.0f}ms')
+                    print(f'[flux] erased page (no mask) '
+                          f'{img.shape[1]}x{img.shape[0]} in {elapsed:.0f}ms')
                     stats = None
-                    if measured is not None:
-                        total = int(m.sum())
-                        stats = {
-                            'text_color': measured[0],
-                            'text_ratio': round(total / float(m.size), 4) if m.size else 0.0,
-                        }
+                else:
+                    m = detect_text_mask(img, kind, text_mask=text_mask)
+                    if not m.any():
+                        out, stats = img, None
+                    else:
+                        # 取色要在擦除之前量（inpaint 之后笔画像素就没了）。FLUX 路径
+                        # 也走同一份 measure_ink_color，切引擎不丢「自动取色」。
+                        measured = measure_ink_color(img, ink_mask if ink_mask is not None
+                                                     else text_mask)
+                        out, elapsed = flux_erase.erase_roi(
+                            img, m.astype(np.uint8) * 255,
+                            steps=int(request.form.get('flux_steps', 4)),
+                            dilate=int(request.form.get('flux_dilate', 17)))
+                        print(f'[flux] erased ROI {img.shape[1]}x{img.shape[0]} '
+                              f'in {elapsed:.0f}ms')
+                        stats = None
+                        if measured is not None:
+                            total = int(m.sum())
+                            stats = {
+                                'text_color': measured[0],
+                                'text_ratio': round(total / float(m.size), 4) if m.size else 0.0,
+                            }
             except Exception as e:
                 import traceback
                 traceback.print_exc()

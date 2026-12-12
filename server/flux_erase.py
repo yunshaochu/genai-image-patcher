@@ -130,31 +130,41 @@ def _to_square(img, canvas):
 def erase_roi(bgr_roi, mask, steps=4, dilate=17, canvas=512, seed=0):
     """对单个 ROI 跑 FLUX 擦除，返回 `(擦除后的 BGR 图, 耗时毫秒)`。
 
-    mask 必须与 bgr_roi 同尺寸（0/255，单通道或三通道均可）。
+    mask 必须与 bgr_roi 同尺寸（0/255，单通道或三通道均可）；**传 None = 无掩码**：
+    整张输入都交给模型重画（送给 pipeline 的掩码全白），输出不再按掩码与原图合并。
+    模型始终以原图 latent 为条件（见 flux_inpaint_pipeline.py 的
+    `latents = (1 - latent_mask) * 原图 + latent_mask * 模型输出`），所以它看得见
+    原图、自己把字擦掉 —— 「整页擦除」走的就是这条路。
     """
     import torch
     with _lock:
         pipe = _load()
 
-        if mask.ndim == 3:
-            mask = mask[:, :, 0]
-        if mask.shape[:2] != bgr_roi.shape[:2]:
-            raise RuntimeError(
-                f'mask {mask.shape[:2]} != image {bgr_roi.shape[:2]}')
+        no_mask = mask is None
+        m = None
+        if not no_mask:
+            if mask.ndim == 3:
+                mask = mask[:, :, 0]
+            if mask.shape[:2] != bgr_roi.shape[:2]:
+                raise RuntimeError(
+                    f'mask {mask.shape[:2]} != image {bgr_roi.shape[:2]}')
 
-        m = (mask > 127).astype(np.uint8) * 255
-        if not m.any():
-            return bgr_roi, 0.0
-        if dilate > 0:
-            m = cv2.dilate(m, cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (dilate, dilate)))
+            m = (mask > 127).astype(np.uint8) * 255
+            if not m.any():
+                return bgr_roi, 0.0
+            if dilate > 0:
+                m = cv2.dilate(m, cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (dilate, dilate)))
 
         # 画布必须是 16 的倍数（vae_scale_factor * 2）
         canvas = max(64, (int(canvas) // 16) * 16)
 
         t0 = time.time()
         sq_img, ih, iw = _to_square(bgr_roi, canvas)
-        sq_mask, _, _ = _to_square(m, canvas)
+        if no_mask:
+            sq_mask = np.full((canvas, canvas), 255, np.uint8)
+        else:
+            sq_mask, _, _ = _to_square(m, canvas)
 
         out = pipe(image=sq_img, mask=sq_mask, prompt_embeds=_prompt_embeds,
                    height=canvas, width=canvas, num_inference_steps=int(steps),
@@ -174,8 +184,9 @@ def erase_roi(bgr_roi, mask, steps=4, dilate=17, canvas=512, seed=0):
         if gen.shape[:2] != bgr_roi.shape[:2]:
             gen = cv2.resize(gen, (bgr_roi.shape[1], bgr_roi.shape[0]),
                              interpolation=cv2.INTER_CUBIC)
-        # 只在 mask 内采用生成结果，mask 外一律保留原像素
-        merged = np.where((m > 0)[..., None], gen, bgr_roi).astype(np.uint8)
+        # 只在 mask 内采用生成结果，mask 外一律保留原像素；无掩码时整张都用生成结果。
+        merged = (gen if no_mask
+                  else np.where((m > 0)[..., None], gen, bgr_roi)).astype(np.uint8)
 
         elapsed = (time.time() - t0) * 1000
         if _device == 'cuda':

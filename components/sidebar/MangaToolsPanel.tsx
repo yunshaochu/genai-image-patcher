@@ -273,22 +273,24 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                                 />
                                 <span className="text-[9px] text-skin-muted leading-tight">{t(lang, 'eraseEngineFluxAllowCpu')}</span>
                             </label>
-                            {/* 整块擦除：只给 FLUX 用（本地引擎整格会糊） */}
-                            <div className="flex items-center justify-between gap-2 mt-2">
-                                <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
-                                    <span className="truncate">{t(lang, 'eraseWholeBox')}</span>
-                                    <HelpTip text={t(lang, 'eraseWholeBoxDesc')} />
-                                </span>
-                                <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                                    <input
-                                        type="checkbox"
-                                        className="sr-only peer"
-                                        checked={!!config.eraseWholeBox}
-                                        onChange={(e) => onChange('eraseWholeBox', e.target.checked)}
-                                    />
-                                    <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
-                                </label>
-                            </div>
+                            {/* 整页擦除：只在纯 FLUX 引擎下可用（混合要按框路由本地 / FLUX） */}
+                            {config.eraseEngine === 'flux' && (
+                                <div className="flex items-center justify-between gap-2 mt-2">
+                                    <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                                        <span className="truncate">{t(lang, 'eraseWholePage')}</span>
+                                        <HelpTip text={t(lang, 'eraseWholePageDesc')} />
+                                    </span>
+                                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                                        <input
+                                            type="checkbox"
+                                            className="sr-only peer"
+                                            checked={!!config.eraseWholePage}
+                                            onChange={(e) => onChange('eraseWholePage', e.target.checked)}
+                                        />
+                                        <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
+                                    </label>
+                                </div>
+                            )}
                         </>
                     )}
                 </div>

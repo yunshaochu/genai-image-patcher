@@ -13,6 +13,8 @@ import {
   syncBubbleStatuses,
   eraseBaseUrlOf,
   buildErasedPageCanvas,
+  erasePageCanvas,
+  pageEraseKey,
   regionToPx,
   maskBitmap,
   ErasedCacheEntry,
@@ -287,12 +289,37 @@ const revertEraseFields = (current: Region, snap: EraseSnapshot): Region => {
   const out = { ...current };
   if (Object.is(current.editorErased, snap.next.editorErased)) out.editorErased = snap.prev.editorErased;
   if (Object.is(current.editorFrozenText, snap.next.editorFrozenText)) out.editorFrozenText = snap.prev.editorFrozenText;
-  if (Object.is(current.editorFrozenByErase, snap.next.editorFrozenByErase)) out.editorFrozenByErase = snap.prev.editorFrozenByErase;
   if (Object.is(current.editorText, snap.next.editorText)) out.editorText = snap.prev.editorText;
   if (Object.is(current.manualEraseMask, snap.next.manualEraseMask)) out.manualEraseMask = snap.prev.manualEraseMask;
   if (Object.is(current.manualEraseRev, snap.next.manualEraseRev)) out.manualEraseRev = snap.prev.manualEraseRev;
   return out;
 };
+
+/**
+ * 整页擦除会动哪些框：非气泡上下文、非 AI 独占、非 AI「擦除」底图、非 AI 重绘气泡
+ * （`aiBubbleBase` 的擦除底图是「先铺 AI 气泡贴图再擦」，整页结果来自纯 preview，
+ * 直接用会把框内的 AI 气泡盖回原图像素）、非冻结（冻结的语义就是原图复原）。
+ */
+const isPageErasable = (r: Region): boolean =>
+  !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase && !r.aiBubbleBase
+  && !r.editorFrozenText?.trim();
+
+/**
+ * 「擦除本页」的作用目标（右侧面板按钮的计数与实际执行共用这一份判定）：
+ * 可擦、且**还没擦过**的框。冻结 / AI 独占 / AI 擦除底图 / AI 重绘气泡 / 上下文框
+ * 都不算 —— 手动冻结是用户显式交给 AI 重绘的，整页按钮不碰。
+ */
+export const isPendingEraseRegion = (r: Region, onlyInsideBubble = false): boolean =>
+  !r.contextOnly && !isAiOwned(r) && !r.aiErasedBase && !r.aiBubbleBase
+  && !r.editorFrozenText?.trim() && !r.editorErased
+  && (!onlyInsideBubble || r.detectedClass === 'text_bubble');
+
+/** 一次合成怎么取擦除底图（见 recompositeRegionInner 的 ensurePageBase）。 */
+interface CompositeOpts {
+  /** true = 走整页结果；false = 只擦这一格（框内面板的单框 / 批量擦除、解冻）。
+   *  省略 = 跟随「整页擦除」开关。 */
+  pageBase?: boolean;
+}
 
 interface UseMangaEditorParams {
   images: UploadedImage[];
@@ -560,6 +587,97 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     []
   );
 
+  // ── 整页擦除（FLUX）──────────────────────────────────────────────────
+  //
+  // 开关打开后（仅 eraseEngine === 'flux'）：擦除不再一框一个请求，而是整张图交给
+  // FLUX 擦一遍（不传掩码），结果按页缓存；每一格的擦除底图从整页结果里裁，框外
+  // 保留原图。一页只跑一次，之后任何框要擦都直接命中缓存。
+  /** imageId → 这一页的干净整页（+ 键）。只在内存，不落盘。 */
+  const pageErasedRef = useRef<Map<string, { key: string; canvas: HTMLCanvasElement }>>(new Map());
+  /** imageId → 正在跑的整页擦除（单飞：同页并发只跑一次）。 */
+  const pageRunRef = useRef<Map<string, {
+    key: string;
+    promise: Promise<{ key: string; canvas: HTMLCanvasElement } | null>;
+  }>>(new Map());
+  /** 整页跑成功后「标记全页可擦框 + fan-out」—— 定义在 scheduleRecomposite 之后，
+   *  这里先放 ref 供 recompositeRegionInner 回调。 */
+  const applyPageEraseRef = useRef<((imageId: string, triggerRegionId: string) => void) | null>(null);
+  /** 已经 fan-out 过的整页结果（`${imageId}|${整页键}`）。fan-out 会把全页的框
+   *  重新排队合成，而那些合成又会命中整页缓存 —— 不记这一笔就会「合成 → fan-out
+   *  → 合成」无限循环。整页键变了（换底图）自然允许再 fan-out 一次。 */
+  const pageFanoutRef = useRef<Set<string>>(new Set());
+  /** 整页结果的「代」：作废一次 +1 —— 在途的那一趟回来时对不上就不再写缓存。 */
+  const pageEpochRef = useRef<Map<string, number>>(new Map());
+
+  /**
+   * 丢掉这一页的整页擦除缓存（在途的那一趟也作废），并允许它重新 fan-out。
+   * 只有「重新擦除」走这里 —— 其它重合成（改字 / 换字号 / 拖框）一律复用缓存；
+   * 框内面板的单框 / 批量擦除根本不碰整页结果。
+   */
+  const invalidatePageErased = useCallback((imageId: string) => {
+    pageErasedRef.current.delete(imageId);
+    pageRunRef.current.delete(imageId);
+    pageEpochRef.current.set(imageId, (pageEpochRef.current.get(imageId) ?? 0) + 1);
+    pageFanoutRef.current.forEach(k => {
+      if (k.startsWith(`${imageId}|`)) pageFanoutRef.current.delete(k);
+    });
+  }, []);
+
+  const pageModeActive = useCallback(
+    () => configRef.current.eraseEngine === 'flux' && !!configRef.current.eraseWholePage,
+    []
+  );
+
+  /**
+   * 拿这一页的干净整页（没有就跑一次）。返回 null = 整页没擦成（失败 / 超时 / 被
+   * 「中断擦除」闸门拦下），调用方按「这一格没擦成」处理。
+   */
+  const ensurePageErased = useCallback(async (
+    imageId: string
+  ): Promise<{ key: string; canvas: HTMLCanvasElement } | null> => {
+    const img = getImage(imageId);
+    const url = configRef.current.pythonBackendUrl;
+    if (!img || !url) return null;
+    const wantKey = pageEraseKey(imageId, img.appliedAsOriginal, img.previewUrl);
+    const cached = pageErasedRef.current.get(imageId);
+    if (cached && cached.key === wantKey) return cached;
+    const inflight = pageRunRef.current.get(imageId);
+    if (inflight && inflight.key === wantKey) return inflight.promise;
+
+    const epochAtStart = pageEpochRef.current.get(imageId) ?? 0;
+    const run = (async () => {
+      // 整页调用期间把本页所有可擦框标成「擦除中」—— 中断按钮的计数如实反映。
+      const eligible = getImage(imageId)?.regions.filter(isPageErasable) ?? [];
+      eligible.forEach(r => markErasing(r.id));
+      try {
+        const imageEl = await loadImage(img.previewUrl);
+        const res = await erasePageCanvas(imageEl, {
+          imageId,
+          appliedAsOriginal: img.appliedAsOriginal,
+          previewUrl: img.previewUrl,
+          pythonBackendUrl: url,
+          allowCpu: configRef.current.fluxAllowCpu,
+        });
+        // 期间这一页被作废过（重新擦除 / 撤回擦除后再点擦除）：这份结果一律不写
+        // 缓存，下一次擦除会重跑整页（调用方照常拿它合成这一格）。
+        if (res && (pageEpochRef.current.get(imageId) ?? 0) === epochAtStart) {
+          pageErasedRef.current.set(imageId, res);
+        }
+        return res;
+      } finally {
+        // 没交给 recomposite 的框自己清掉（交给它的由 recompositeRegion 的 finally 清）。
+        eligible.forEach(r => clearErasing(r.id));
+      }
+    })();
+    pageRunRef.current.set(imageId, { key: wantKey, promise: run });
+    try {
+      return await run;
+    } finally {
+      const cur = pageRunRef.current.get(imageId);
+      if (cur?.promise === run) pageRunRef.current.delete(imageId);
+    }
+  }, [getImage, markErasing, clearErasing]);
+
   /**
    * 有效重绘场景：本框覆盖 ?? 全局默认场景。
    * 已完成的框用**完成时**的场景（effectiveIntentOf），不跟随当前默认场景。
@@ -640,11 +758,16 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    * imagesRef lags one React commit behind updateImage — without it the
    * first recomposite after a state flip would read the stale editor fields.
    */
-  const recompositeRegionInner = useCallback(async (imageId: string, regionId: string, regionOverride?: Region) => {
+  const recompositeRegionInner = useCallback(async (
+    imageId: string,
+    regionId: string,
+    regionOverride?: Region,
+    opts?: CompositeOpts
+  ): Promise<boolean> => {
     const img = getImage(imageId);
     const region = regionOverride ?? img?.regions.find(r => r.id === regionId);
-    if (!img || !region) return;
-    if (isAiOwned(region)) return;
+    if (!img || !region) return false;
+    if (isAiOwned(region)) return false;
     const epochAtStart = revertEpochRef.current.get(regionId) ?? 0;
 
     // 该区域指定了特殊字体（dock 手选 / AI 自动识别 / 会话恢复）时先确保字体
@@ -675,6 +798,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     try {
       const imageEl = await buildEditorBase(img, region);
       onStage('预览解码+底色');
+      // 整页擦除：这一格不从整页结果取底图时（AI 重绘气泡里的框）照旧逐框擦。
+      let pageUsed = false;
+      let pageFanoutKey = '';
       const result = await compositeRegionPatch(
         imageEl,
         region,
@@ -690,20 +816,44 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         !!configRef.current.detectionTextMask,
         configRef.current.eraseEngine,
         configRef.current.fluxAllowCpu,
-        !!configRef.current.eraseWholeBox,
-        { onEraseState: (state) => { if (state === 'start') markErasing(regionId); } }
+        {
+          onEraseState: (state) => { if (state === 'start') markErasing(regionId); },
+          ensurePageBase: (opts?.pageBase ?? pageModeActive()) && !region.aiBubbleBase
+            ? async () => {
+              const page = await ensurePageErased(imageId);
+              // 只有「这一页第一次用上整页结果」才 fan-out（见 pageFanoutRef）：
+              // 之后改字 / 换字号 / 拖框触发的重合成只是从缓存裁，不能再把全页
+              // 的框重排一遍。
+              if (page) {
+                const fanoutKey = `${imageId}|${page.key}`;
+                if (!pageFanoutRef.current.has(fanoutKey)) {
+                  pageUsed = true;
+                  pageFanoutKey = fanoutKey;
+                }
+              }
+              return page;
+            }
+            : undefined,
+        }
       );
       // 擦除没擦成（失败 / 超时 / 被「中断擦除」闸门拦下）：这一格回到点击擦除之前
       // 的状态，**整个合成结果都不写回** —— 画面停在点击前的贴图，绝不能出现
       // 「原文 + 译文叠字」却标着已擦除。
       if (result?.eraseFailed) {
         revertErasedRegion(imageId, regionId);
-        return;
+        return false;
+      }
+      // 整页擦除跑通了：把本页其余可擦的框也标记 + 排队重合成（都从整页缓存裁，
+      // 不再发请求）。触发框自己已经在合成中，不重复排队。**一页只做一次** —— 记下
+      // 整页键，挡住「合成 → fan-out → 合成」的循环。
+      if (pageUsed) {
+        pageFanoutRef.current.add(pageFanoutKey);
+        applyPageEraseRef.current?.(imageId, regionId);
       }
       // 擦成了（或这一趟根本没发起擦除）：这一格的快照结清。
       eraseSnapshotRef.current.delete(`${imageId}|${regionId}`);
       // 期间这一格发生过回退 → 本次合成结果已经过期（它用的是回退前的 region），作废。
-      if ((revertEpochRef.current.get(regionId) ?? 0) !== epochAtStart) return;
+      if ((revertEpochRef.current.get(regionId) ?? 0) !== epochAtStart) return false;
       const url = result?.url ?? null;
       // 自动取色量到的墨色写回区域：本版贴图已经用它画过了（合成器先擦除再
       // 排版），所以这里只是把同一个值落到数据上 —— dock 的色块、画笔预览、
@@ -856,34 +1006,43 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
           );
         }));
       }
+      return true;
     } catch (e: any) {
       console.error('Editor composite failed', e);
       setErrorMsg('Editor composite failed: ' + (e?.message || e));
+      return false;
     }
-  }, [getImage, updateImage, setErrorMsg, buildErasePersist, markErasing, revertErasedRegion]);
+  }, [getImage, updateImage, setErrorMsg, buildErasePersist, markErasing, revertErasedRegion, pageModeActive, ensurePageErased]);
 
   /**
    * 对外入口：不管这一趟怎么收场（早退 / 抛错 / 成功），都把这一格从「擦除中」里
    * 摘掉 —— 涂抹 / 重新擦除这些路径是直接 await 它的，没有 runRecomposite 那一层。
+   * 返回这一趟有没有擦成（擦除失败 / 被中断 / 合成抛错都是 false）。
    */
   const recompositeRegion = useCallback(async (
     imageId: string,
     regionId: string,
-    regionOverride?: Region
-  ) => {
+    regionOverride?: Region,
+    opts?: CompositeOpts
+  ): Promise<boolean> => {
     try {
-      await recompositeRegionInner(imageId, regionId, regionOverride);
+      return await recompositeRegionInner(imageId, regionId, regionOverride, opts);
     } finally {
       clearErasing(regionId);
     }
   }, [recompositeRegionInner, clearErasing]);
 
   /** Run one composite, tracking the region as "compositing" while it runs. */
-  const runRecomposite = useCallback((imageId: string, regionId: string, regionOverride?: Region) => {
+  const runRecomposite = useCallback((
+    imageId: string,
+    regionId: string,
+    regionOverride?: Region,
+    opts?: CompositeOpts
+  ) => {
     const key = `${imageId}|${regionId}`;
     compositedAtRef.current.set(key, performance.now());
     compositingRef.current.add(key);
-    void recompositeRegion(imageId, regionId, regionOverride).finally(() => compositingRef.current.delete(key));
+    void recompositeRegion(imageId, regionId, regionOverride, opts).finally(() => compositingRef.current.delete(key));
   }, [recompositeRegion]);
 
   /**
@@ -905,7 +1064,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     imageId: string,
     regionId: string,
     delay = RECOMPOSITE_DEBOUNCE_MS,
-    regionOverride?: Region
+    regionOverride?: Region,
+    opts?: CompositeOpts
   ) => {
     const key = `${imageId}|${regionId}`;
     // Timing: remember when the user touched this box, so the composite can
@@ -914,7 +1074,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     const pending = debounceRef.current.get(key);
     const idleFor = performance.now() - (compositedAtRef.current.get(key) ?? -Infinity);
     if (!pending && !compositingRef.current.has(key) && idleFor >= delay) {
-      runRecomposite(imageId, regionId, regionOverride);
+      runRecomposite(imageId, regionId, regionOverride, opts);
       return;
     }
     if (pending) clearTimeout(pending);
@@ -926,7 +1086,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         return;
       }
       // Post-commit: read the (newer) region back instead of a stale override.
-      runRecomposite(imageId, regionId);
+      runRecomposite(imageId, regionId, undefined, opts);
     };
     debounceRef.current.set(key, setTimeout(fire, delay));
   }, [runRecomposite]);
@@ -1031,7 +1191,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
         const patched: Region = {
           ...r,
           ...(canUnfreeze
-            ? { editorText: r.editorFrozenText, editorFrozenText: undefined, editorFrozenByErase: undefined }
+            ? { editorText: r.editorFrozenText, editorFrozenText: undefined }
             : {}),
           // 底图是 AI 擦出来的干净图，不需要再泛洪擦除。
           ...(needsLayerCleanup ? { editorErased: false } : {}),
@@ -1047,7 +1207,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
             return {
               ...x,
               ...(unfreeze
-                ? { editorText: x.editorFrozenText, editorFrozenText: undefined, editorFrozenByErase: undefined }
+                ? { editorText: x.editorFrozenText, editorFrozenText: undefined }
                 : {}),
               ...(needsLayerCleanup ? { editorErased: false } : {}),
             };
@@ -1100,21 +1260,38 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    * DISCRETE_RECOMPOSITE_DEBOUNCE_MS.
    */
   /**
-   * 「擦除成功后自动冻结」（AppConfig.freezeErasedBoxes）：编辑器擦除一落地，就把
-   * 已经排上的译文搬进 editorFrozenText —— 画面上只留擦干净的底图，译文转成冻结态
-   * 等 AI 重绘去画中文（本地擦除在气泡里很准，本地嵌字却常常还原不了观感）。
-   *
-   * 没有译文的框没有可冻结的东西，原样返回。打 editorFrozenByErase 标记：关掉开关
-   * 时要靠它认出「这些冻结是本功能造成的」，才敢还原成编辑器擦除（见 syncEraseFreeze）。
+   * 整页擦除跑通之后：把本页**其余**可擦的框也换成整页结果 —— 没擦过的标记
+   * `editorErased`（走 mergeEditorUpdates，逐框记快照，失败也能回退），已经逐框擦过
+   * 的丢掉逐框缓存（整页模式下全页文字框都用整页结果）。
+   * 全部从整页缓存裁，不再发请求。触发框自己已经在合成中，不重复排队。
    */
-  const freezeErasedIfNeeded = useCallback((r: Region, updates: EditorFieldUpdates): Region => {
-    if (!configRef.current.freezeErasedBoxes) return r;
-    // 只认「这一次更新把擦除打开」：擦完之后用户在框里手打译文不该被抢进冻结区
-    // （那时候他要的是自己嵌字，不是交给 AI）。批次对齐走 syncEraseFreeze。
-    if (updates.editorErased !== true) return r;
-    if (!r.editorErased || !r.editorText?.trim() || r.aiErasedBase) return r;
-    return { ...r, editorFrozenText: r.editorText, editorText: undefined, editorFrozenByErase: true };
-  }, []);
+  const applyPageErase = useCallback((imageId: string, triggerRegionId: string) => {
+    const img = getImage(imageId);
+    if (!img) return;
+    const nextById = new Map<string, Region>();
+    const resync: string[] = [];
+    for (const r of img.regions) {
+      if (r.id === triggerRegionId || !isPageErasable(r)) continue;
+      if (r.editorErased) {
+        dropErasedCache(r.id);
+        resync.push(r.id);
+        continue;
+      }
+      const next = mergeEditorUpdates(r, { editorErased: true });
+      nextById.set(r.id, next);
+      recordEraseSnapshot(imageId, r, next);
+    }
+    if (nextById.size > 0) {
+      updateImage(imageId, current => ({
+        ...current,
+        regions: current.regions.map(r => nextById.get(r.id) ?? r),
+      }));
+    }
+    for (const [id, next] of nextById) scheduleRecomposite(imageId, id, 0, next);
+    for (const id of resync) scheduleRecomposite(imageId, id, 0);
+  }, [getImage, updateImage, dropErasedCache, recordEraseSnapshot, scheduleRecomposite]);
+
+  useEffect(() => { applyPageEraseRef.current = applyPageErase; }, [applyPageErase]);
 
   const updateEditorRegion = useCallback((
     imageId: string,
@@ -1131,7 +1308,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     // scheduleRecomposite because the leading-edge composite may run before
     // React commits, and reading the store back at that point would compose the
     // PREVIOUS content (the "picture is one edit behind" bug).
-    const nextRegion = target ? freezeErasedIfNeeded(mergeEditorUpdates(target, updates), updates) : undefined;
+    const nextRegion = target ? mergeEditorUpdates(target, updates) : undefined;
     // 显式「擦除原文」：放行中断闸门 + 记快照（失败 / 中断时按它回退）。
     if (updates.editorErased === true && target && nextRegion) {
       resumeErase();
@@ -1139,10 +1316,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     }
     updateImage(imageId, img => ({
       ...img,
-      regions: img.regions.map(r => (r.id === regionId ? freezeErasedIfNeeded(mergeEditorUpdates(r, updates), updates) : r)),
+      regions: img.regions.map(r => (r.id === regionId ? mergeEditorUpdates(r, updates) : r)),
     }));
-    scheduleRecomposite(imageId, regionId, opts?.debounceMs, nextRegion);
-  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded, resumeErase, recordEraseSnapshot]);
+    // 框内面板的单框擦除只擦这一格：整页模式下也不跑整页、不 fan-out
+    // （整页只留给右侧面板的「擦除本页 / 重新擦除」）。
+    scheduleRecomposite(imageId, regionId, opts?.debounceMs, nextRegion,
+      updates.editorErased === true ? { pageBase: false } : undefined);
+  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, resumeErase, recordEraseSnapshot]);
 
   /**
    * 批量编辑：对一批框施加同一套 editor 字段更新（多选面板用）。
@@ -1165,17 +1345,20 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     if (!img || regionIds.length === 0) return 0;
     const idSet = new Set(regionIds);
     const nextById = new Map<string, Region>();
+    /** 这次更新把擦除打开的框 —— 批量擦除是框级动作，整页模式下也逐框擦。 */
+    const erasedIds = new Set<string>();
     for (const r of img.regions) {
       if (!idSet.has(r.id) || isAiOwned(r)) continue;
       const updates = buildUpdates(r);
       if (!updates || Object.keys(updates).length === 0) continue;
       // 撤回擦除（editorErased: false）与单框路径一样要丢掉擦除缓存。
       if (updates.editorErased === false) dropErasedCache(r.id);
-      const next = freezeErasedIfNeeded(mergeEditorUpdates(r, updates), updates);
+      const next = mergeEditorUpdates(r, updates);
       // 批量「擦除原文」：放行中断闸门 + 逐框记快照。
       if (updates.editorErased === true) {
         resumeErase();
         recordEraseSnapshot(imageId, r, next);
+        erasedIds.add(r.id);
       }
       nextById.set(r.id, next);
     }
@@ -1186,10 +1369,11 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     }));
     // 每个框单独排队合成（防抖键是 imageId|regionId，互不影响）。
     for (const [id, nr] of nextById) {
-      scheduleRecomposite(imageId, id, opts?.debounceMs, nr);
+      scheduleRecomposite(imageId, id, opts?.debounceMs, nr,
+        erasedIds.has(id) ? { pageBase: false } : undefined);
     }
     return nextById.size;
-  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, freezeErasedIfNeeded, resumeErase, recordEraseSnapshot]);
+  }, [getImage, updateImage, scheduleRecomposite, dropErasedCache, resumeErase, recordEraseSnapshot]);
 
   /** Drop the per-region erase cache + any pending composite (region deleted). */
   const dropRegionCache = useCallback((imageId: string, regionId: string) => {
@@ -1216,6 +1400,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   const [erasePaintPending, setErasePaintPending] = useState(0);
 
   const runManualEraseStroke = useCallback(async (stroke: ManualEraseStroke) => {
+    // 整页擦除模式不看手动掩码（整页本来就没有掩码）—— 涂抹直接忽略：涂了没反应，
+    // 但不报错、不写掩码、不补框、不入撤销栈。
+    if (pageModeActive()) return;
     const img = getImage(stroke.imageId);
     if (!img) return;
     const imgW = stroke.canvas.width;
@@ -1554,17 +1741,21 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       let erasedPage: HTMLCanvasElement | undefined;
       if (configRef.current.enableEraseJudgedFreeze) {
         try {
-          erasedPage = await buildErasedPageCanvas(imageEl, targets, {
-            imgW: imageEl.naturalWidth,
-            imgH: imageEl.naturalHeight,
-            contextBubbles: getContextBubbles(img),
-            pythonBackendUrl: configRef.current.pythonBackendUrl,
-            useTextMask: !!configRef.current.detectionTextMask,
-            engine: configRef.current.eraseEngine,
-            allowCpu: configRef.current.fluxAllowCpu,
-            wholeBox: !!configRef.current.eraseWholeBox,
-            signal,
-          });
+          if (pageModeActive()) {
+            // 整页擦除：直接复用页面缓存（冷页会跑一次整页），不再逐框预擦除。
+            erasedPage = (await ensurePageErased(imageId))?.canvas;
+          } else {
+            erasedPage = await buildErasedPageCanvas(imageEl, targets, {
+              imgW: imageEl.naturalWidth,
+              imgH: imageEl.naturalHeight,
+              contextBubbles: getContextBubbles(img),
+              pythonBackendUrl: configRef.current.pythonBackendUrl,
+              useTextMask: !!configRef.current.detectionTextMask,
+              engine: configRef.current.eraseEngine,
+              allowCpu: configRef.current.fluxAllowCpu,
+              signal,
+            });
+          }
         } catch (e) {
           // 预擦除整条挂掉不能让翻译跟着挂：退回「不带第二张图」的今天行为。
           console.warn('[翻译] 预擦除失败，本次翻译不带擦除对照图', e);
@@ -1812,9 +2003,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       ...region,
       editorText: region.editorFrozenText,
       editorFrozenText: undefined,
-      // 手动解冻 = 用户接手这一格，自动冻结的标记一并清掉（否则关掉开关时会被
-      // 当成「本功能冻结的」再还原一次）。
-      editorFrozenByErase: undefined,
       editorErased: region.aiBubbleBase || region.aiErasedBase ? false : true,
     };
     updateImage(imageId, current => ({
@@ -1826,7 +2014,8 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       resumeErase();
       recordEraseSnapshot(imageId, region, next);
     }
-    await recompositeRegion(imageId, regionId, next);
+    // 解冻是单框动作：只擦这一格，整页模式下也不跑整页（见 { pageBase: false }）。
+    await recompositeRegion(imageId, regionId, next, { pageBase: false });
   }, [isImageLocked, getImage, recompositeRegion, updateImage, resumeErase, recordEraseSnapshot]);
 
   /**
@@ -1979,7 +2168,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       restoreBoxes: undefined,
       editorText: undefined,
       editorFrozenText: undefined,
-      editorFrozenByErase: undefined,
       customTranslation: undefined,
       sourceText: undefined,
       editorErased: false,
@@ -2064,7 +2252,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       // 冻结框把译文搬上来；已经铺过色的框保持原文（只是换底色）。
       editorText: r.editorText?.trim() ? r.editorText : r.editorFrozenText,
       editorFrozenText: undefined,
-      editorFrozenByErase: undefined,
       editorWhitedOut: true,
       editorWhiteoutFill: mode,
       editorWhiteoutColor: mode === 'measured'
@@ -2170,65 +2357,6 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   }, [busy, unfillFrozenInImage]);
 
   /**
-   * 「擦除成功后自动冻结」的开关落地（AppConfig.freezeErasedBoxes）。
-   *
-   * `enabled = true`：把 scope 内**编辑器擦除成功、且已经有译文**的框冻结 ——
-   * 译文搬进 editorFrozenText，画面上只留擦干净的底图，等 AI 重绘去画中文。
-   * `enabled = false`：只还原**本功能冻结过**的框（Region.editorFrozenByErase）：
-   * 译文填回 editorText、按擦除结果重新排版，也就是恢复成「编辑器擦除」的样子。
-   *
-   * 两种方向都跳过 AI 重绘占位的框：AI 重绘的「擦除」（aiErasedBase）/「翻译」
-   * /「自定义」（isAiOwned）优先级都高于编辑器擦除，那些框原样保留 —— 冻结的继续
-   * 冻结交给重绘管线，绝不因为关掉这个开关就被编辑器抢回去。
-   *
-   * `imageIds` 就是 作用范围（当前图片 / 所有图片）。
-   */
-  const syncEraseFreeze = useCallback(async (imageIds: string[], enabled: boolean) => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      for (const imageId of imageIds) {
-        const img = getImage(imageId);
-        if (!img) continue;
-        const nextById = new Map<string, Region>();
-        for (const r of img.regions) {
-          if (r.contextOnly) continue;
-          // AI 重绘的擦除 / 翻译 / 自定义占位优先，编辑器这边一律让位。
-          if (isAiOwned(r) || r.aiErasedBase) continue;
-          if (enabled) {
-            if (!r.editorErased || !r.editorText?.trim()) continue;
-            nextById.set(r.id, {
-              ...r,
-              editorFrozenText: r.editorText,
-              editorText: undefined,
-              editorFrozenByErase: true,
-            });
-          } else {
-            if (!r.editorFrozenByErase || !r.editorFrozenText?.trim()) continue;
-            nextById.set(r.id, {
-              ...r,
-              editorText: r.editorFrozenText,
-              editorFrozenText: undefined,
-              editorFrozenByErase: undefined,
-            });
-          }
-        }
-        if (nextById.size === 0) continue;
-        updateImage(imageId, current => ({
-          ...current,
-          regions: current.regions.map(r => nextById.get(r.id) ?? r),
-        }));
-        // 逐个重建贴图：冻结要撤掉排上的字，还原要把字重新排回去。
-        for (const nr of nextById.values()) {
-          await recompositeRegion(imageId, nr.id, nr);
-        }
-      }
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, getImage, updateImage, recompositeRegion]);
-
-  /**
    * 重新擦除（一页）：把这一页所有「编辑器泛洪擦除」过的框的擦除结果作废，重跑
    * 一遍合成 —— 擦除算法改进后（后端 /erase 或本地兜底），用它一次性刷新已有的
    * 旧结果，不必逐框点「撤回擦除 → 再擦除」。
@@ -2244,30 +2372,70 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     if (!img) return;
     // 「只擦除气泡内的文字」：重新擦除同样遵守（见 AppConfig.eraseOnlyInsideBubble）。
     const onlyInsideBubble = !!configRef.current.eraseOnlyInsideBubble;
-    // 「擦除成功后冻结」：重新擦除也是一次擦除成功 —— 有译文的框顺手冻结，于是
-    // 画面只剩擦干净的底图，译文挂进冻结区等 AI 重绘（作用范围沿用 当前图片 /
-    // 所有图片，reeraseAllImages 逐页调用本函数）。
-    const freeze = !!configRef.current.freezeErasedBoxes;
     const targets = img.regions.filter(r => isReerasableRegion(r, onlyInsideBubble));
     // 用户显式动作：放行中断闸门。
     resumeErase();
+    // 整页模式：重新擦除 = 显式要求重跑，这一页的整页缓存一并丢掉（否则只是把
+    // 旧整页再裁一遍，看不出任何区别）。第一格合成时重跑整页，其余格命中新缓存。
+    invalidatePageErased(imageId);
     for (const r of targets) {
       // 中断之后剩下的框一个都不碰（缓存还没丢、状态也没改，画面停在点击前）。
       if (isEraseStopped()) break;
       dropErasedCache(r.id);
-      const frozen = freeze && !r.aiErasedBase && !!r.editorText?.trim()
-        ? { ...r, editorFrozenText: r.editorText, editorText: undefined, editorFrozenByErase: true }
-        : null;
-      recordEraseSnapshot(imageId, r, frozen ?? r);
-      if (frozen) {
-        updateImage(imageId, current => ({
-          ...current,
-          regions: current.regions.map(x => (x.id === frozen.id ? frozen : x)),
-        }));
-      }
-      await recompositeRegion(imageId, r.id, frozen ?? undefined);
+      recordEraseSnapshot(imageId, r, r);
+      await recompositeRegion(imageId, r.id);
     }
-  }, [getImage, dropErasedCache, recompositeRegion, updateImage, resumeErase, recordEraseSnapshot]);
+  }, [getImage, dropErasedCache, recompositeRegion, resumeErase, recordEraseSnapshot, invalidatePageErased]);
+
+  /**
+   * 擦除本页（一页）：把这一页**还没擦过**的可擦框擦掉（已擦过的不动，冻结 / AI
+   * 框不碰，见 isPendingEraseRegion）。右侧面板在「还有框没擦」时显示的就是它。
+   *
+   * 整页模式开着时第一格就会跑整页，跑通后 fan-out 把本页其余可擦的框一起标记 +
+   * 排队（见 applyPageErase）；整页没跑通就到此为止 —— 再逐框试只会把整页重跑 N 遍。
+   * 非整页模式逐框擦，单框失败不影响后面的框。
+   */
+  const erasePageInImage = useCallback(async (imageId: string) => {
+    const img = getImage(imageId);
+    if (!img) return;
+    const onlyInsideBubble = !!configRef.current.eraseOnlyInsideBubble;
+    const targets = img.regions.filter(r => isPendingEraseRegion(r, onlyInsideBubble));
+    if (targets.length === 0) return;
+    // 用户显式动作：放行中断闸门。
+    resumeErase();
+    const pageMode = pageModeActive();
+    const markAndComposite = async (r: Region): Promise<boolean> => {
+      const next = mergeEditorUpdates(r, { editorErased: true });
+      recordEraseSnapshot(imageId, r, next);
+      updateImage(imageId, current => ({
+        ...current,
+        regions: current.regions.map(x => (x.id === next.id ? next : x)),
+      }));
+      return await recompositeRegion(imageId, next.id, next);
+    };
+    if (!(await markAndComposite(targets[0]))) return;
+    for (const r of targets.slice(1)) {
+      // 中断之后剩下的框一个都不碰（状态没改、画面停在点击前）。
+      if (isEraseStopped()) break;
+      // 每轮重读一次当前状态：fan-out / 上一格的回退可能已经改过这一格。
+      const cur = getImage(imageId)?.regions.find(x => x.id === r.id) ?? r;
+      if (cur.editorErased) continue;
+      const ok = await markAndComposite(cur);
+      // 整页模式下一格没擦成 = 整页没跑通，别再逐框重试。
+      if (!ok && pageMode) break;
+    }
+  }, [getImage, updateImage, recompositeRegion, resumeErase, recordEraseSnapshot, pageModeActive]);
+
+  /** 擦除本页 on the current image. */
+  const erasePageImage = useCallback(async (imageId: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await erasePageInImage(imageId);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, erasePageInImage]);
 
   /** 重新擦除 on the current image. */
   const reeraseImage = useCallback(async (imageId: string) => {
@@ -2481,6 +2649,11 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     setErasingIds(prev => (prev.size === 0 ? prev : new Set()));
     eraseSnapshotRef.current.clear();
     revertEpochRef.current.clear();
+    // 整页擦除结果只属于「这一页的像素」，图库整体换掉后一律作废。
+    pageErasedRef.current.clear();
+    pageRunRef.current.clear();
+    pageFanoutRef.current.clear();
+    pageEpochRef.current.clear();
     setComputedFontSizes(prev => (Object.keys(prev).length === 0 ? prev : {}));
   }, []);
 
@@ -2510,12 +2683,12 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     freezeTranslation,
     resetRegion,
     hardResetRegion,
-    syncEraseFreeze,
     fillFrozenImage,
     fillFrozenAllImages,
     unfillFrozenImage,
     unfillFrozenAllImages,
     reeraseImage,
+    erasePageImage,
     reeraseAllImages,
     resyncEditedRegions,
     refreshEditorPatches,

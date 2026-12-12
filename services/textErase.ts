@@ -87,11 +87,17 @@ interface EraseOptions {
    */
   allowCpu?: boolean;
   /**
-   * 「整块擦除」（见 AppConfig.eraseWholeBox）：声明 maskPng 是整格掩码，只圈
-   * 「擦哪儿」、绝不当取色域（整格里大半是底色，量出来的墨色就是底色）。
+   * 整块擦除（FLUX 那一路恒定如此）：声明 maskPng 是整格掩码，只圈「擦哪儿」、
+   * 绝不当取色域（整格里大半是底色，量出来的墨色就是底色）。
    * 本地兜底算法不认掩码，这一档只在后端路径生效。
    */
   wholeBox?: boolean;
+  /**
+   * 「整页擦除」（见 AppConfig.eraseWholePage）：**不传掩码**，整张输入都交给模型
+   * 重画（后端送进 pipeline 的掩码全白，模型仍以原图 latent 为条件，所以它看得见
+   * 原图、自己把字擦掉）。仅 `engine === 'flux'` 有效。
+   */
+  noMask?: boolean;
 }
 
 const DEFAULT_TOLERANCE = 40;
@@ -199,6 +205,7 @@ export const eraseTextInCanvasViaBackend = async (
     form.append('ink_mask', options.inkMaskPng);
   }
   if (options.wholeBox) form.append('full_box', '1');
+  if (options.noMask) form.append('no_mask', '1');
   if (options.wantInk) form.append('want_ink', '1');
   if (options.engine === 'flux') form.append('engine', 'flux');
   // 头铁开关：没它时后端在没有 CUDA 的机器上直接 503（见 server/app.py）。

@@ -14,7 +14,7 @@ import { t } from '../services/translations';
 import { loadImage } from '../services/imageUtils';
 import { resolveAutoFontSize, editorRegionDisplay, LayerDirection } from '../services/mangaEditor';
 import { EDITOR_FONTS, SYSTEM_FONT_STACK, editorFontStack, ensureEditorFontLoaded } from '../services/fontService';
-import { isAiOwned, isReerasableRegion, editorPerfOn, DISCRETE_RECOMPOSITE_DEBOUNCE_MS } from '../hooks/useMangaEditor';
+import { isAiOwned, isReerasableRegion, isPendingEraseRegion, editorPerfOn, DISCRETE_RECOMPOSITE_DEBOUNCE_MS } from '../hooks/useMangaEditor';
 import { DockActions, useRunGating } from './sidebar/DockActions';
 import { LayerOrderButtons } from './sidebar/LayerOrderButtons';
 import { HelpTip } from './sidebar/HelpTip';
@@ -105,9 +105,8 @@ interface EditorDockProps {
   onUnfillFrozenAll: () => void;
   /** 重新擦除：把本图所有「编辑器擦除」过的框重跑一遍 erase（算法更新后刷新旧结果）。 */
   onReerase: () => void;
-  /** 「擦除成功后冻结」开关切换：把 作用范围 内已有的擦除结果对齐到新模式
-   *  （打开 = 冻结，关闭 = 还原本功能冻结的那些）。 */
-  onSyncEraseFreeze?: (imageIds: string[], enabled: boolean) => void;
+  /** 擦除本页：本图还有没擦过的框时按钮就是这个 —— 把它们擦掉（已擦过的不动）。 */
+  onErasePage: () => void;
   /** Scope「所有图片」variant of 重新擦除. */
   onReeraseAll: () => void;
   /** Result actions (pinned footer). Scope-aware: `true` = every loaded image. */
@@ -582,7 +581,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
   onTranslate, onTranslateAll,
   translating, translatingImageIds, onStopTranslate,
   onUnfreeze, onFreeze, onFillFrozen, onFillFrozenAll, onUnfillFrozen, onUnfillFrozenAll,
-  onReerase, onReeraseAll, onSyncEraseFreeze,
+  onReerase, onErasePage, onReeraseAll,
   onDownload, onApplyAsOriginal, onReorderRegion,
   angleMeasureArmed = false, onToggleAngleMeasure, onOpenHelp, glossary,
 }) => {
@@ -1139,6 +1138,12 @@ const EditorDock: React.FC<EditorDockProps> = ({
     const bubbleOnlyErase = !!config.eraseOnlyInsideBubble;
     const reeraseCount = scopedImages.reduce((n, img) =>
       n + img.regions.filter(r => isReerasableRegion(r, bubbleOnlyErase)).length, 0);
+    // 「擦除本页」的目标：本图可擦但还没擦过的框（冻结 / AI 框不算）。只有「当前图片」
+    // 范围才切成这个按钮 —— 「所有图片」保持「重新擦除」。
+    const pendingEraseCount = imageScope === 'current'
+      ? image.regions.filter(r => isPendingEraseRegion(r, bubbleOnlyErase)).length
+      : 0;
+    const isErasePageMode = pendingEraseCount > 0;
 
     const runTranslate = () => (imageScope === 'all' ? onTranslateAll() : onTranslate());
     /** 批量按钮共用的二次确认：作用范围是「所有图片」时先 arm 再执行。 */
@@ -1161,7 +1166,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
     };
     const runReerase = () => {
       const isAll = imageScope === 'all';
-      armOrRun('reerase', () => (isAll ? onReeraseAll() : onReerase()));
+      armOrRun('reerase', () => (isAll ? onReeraseAll() : isErasePageMode ? onErasePage() : onReerase()));
     };
 
     return (
@@ -1346,9 +1351,10 @@ const EditorDock: React.FC<EditorDockProps> = ({
             </div>
           )}
 
-          {/* 擦除：把本页（或所有图片）所有「编辑器擦除」过的框重跑一遍 erase。
-              擦除算法更新后用它一次性刷新旧结果，不必逐框「撤回擦除 → 再擦除」。
-              AI 重绘的「擦除」产物不在其中（见 isReerasableRegion）。
+          {/* 擦除：本图还有没擦过的框时按钮是「擦除本页」（把可擦的框擦掉）；全都擦过
+              之后变成「重新擦除」——把「编辑器擦除」过的框重跑一遍 erase，擦除算法更新后
+              用它一次性刷新旧结果，不必逐框「撤回擦除 → 再擦除」。
+              AI 重绘的「擦除」产物不在其中（见 isReerasableRegion / isPendingEraseRegion）。
               高级设置（默认折叠）：只擦除气泡内的文字 —— 本地擦除在气泡外往往越擦
               越糊，那一类留给 AI 重绘 / 冻结更合适。 */}
           <div className="pt-2.5 mt-1 border-t border-skin-border/60 space-y-1.5">
@@ -1358,7 +1364,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
             </div>
             <button
               onClick={runReerase}
-              disabled={busy || reeraseCount === 0}
+              disabled={busy || (isErasePageMode ? false : reeraseCount === 0)}
               className={`w-full px-2 py-1.5 text-[10px] font-bold rounded transition-colors disabled:opacity-50 ${
                 confirmDir === 'reerase'
                   ? 'border border-rose-500 text-white bg-rose-500 hover:bg-rose-600 animate-pulse'
@@ -1369,12 +1375,16 @@ const EditorDock: React.FC<EditorDockProps> = ({
                   ? t(lang, 'editorFillConfirmTip')
                   : imageScope === 'all'
                     ? t(lang, 'editorReeraseAllTip')
-                    : reeraseCount === 0 ? t(lang, 'editorReeraseNoneTip') : t(lang, 'editorReeraseTip')
+                    : isErasePageMode
+                      ? t(lang, 'editorErasePageTip')
+                      : reeraseCount === 0 ? t(lang, 'editorReeraseNoneTip') : t(lang, 'editorReeraseTip')
               }
             >
               {confirmDir === 'reerase'
                 ? t(lang, 'editorConfirmTwice')
-                : <>{t(lang, 'editorReerase')}{reeraseCount > 0 ? ` (${reeraseCount})` : ''}</>}
+                : isErasePageMode
+                  ? <>{t(lang, 'editorErasePage')}{` (${pendingEraseCount})`}</>
+                  : <>{t(lang, 'editorReerase')}{reeraseCount > 0 ? ` (${reeraseCount})` : ''}</>}
             </button>
 
             {/* 高级设置：平时折叠，避免挤占面板；开着时在折叠行上留一个标记，
@@ -1393,23 +1403,6 @@ const EditorDock: React.FC<EditorDockProps> = ({
                     checked={!!config.eraseOnlyInsideBubble}
                     onChange={(v) => onConfigChange('eraseOnlyInsideBubble', v)}
                     label={t(lang, 'editorEraseOnlyBubble')}
-                  />
-                </span>
-              </div>
-              {/* 擦除成功后冻结：开关本身是持久设置（之后的擦除自动冻结），切换时
-                  顺便把作用范围内已有的擦除结果对齐 —— 打开就冻结，关掉就还原成
-                  编辑器擦除（AI 重绘占位的框一律让位）。 */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-bold text-skin-text leading-tight">{t(lang, 'editorFreezeErasedBoxes')}</span>
-                <HelpTip text={t(lang, 'editorFreezeErasedBoxesTip')} />
-                <span className="ml-auto">
-                  <DockToggle
-                    checked={!!config.freezeErasedBoxes}
-                    onChange={(v) => {
-                      onConfigChange('freezeErasedBoxes', v);
-                      onSyncEraseFreeze?.(scopedImages.map(img => img.id), v);
-                    }}
-                    label={t(lang, 'editorFreezeErasedBoxes')}
                   />
                 </span>
               </div>
