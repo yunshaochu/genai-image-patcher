@@ -519,13 +519,14 @@ const RegionFontPicker: React.FC<{
  * 面板里的小开关（与设置面板的 Toggle 同观感，尺寸更小，只有 8×4 格）。
  * 面板里只有「高级设置」这种折叠区才会用到开关，所以不复用设置面板那个组件。
  */
-const DockToggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void; disabled?: boolean }> = ({
-  checked, onChange, disabled,
+const DockToggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void; disabled?: boolean; label: string }> = ({
+  checked, onChange, disabled, label,
 }) => (
   <button
     type="button"
     role="switch"
     aria-checked={checked}
+    aria-label={label}
     disabled={disabled}
     onClick={() => onChange(!checked)}
     className={`relative shrink-0 w-8 h-4 rounded-full transition-colors disabled:opacity-40 ${
@@ -554,6 +555,7 @@ const AdvancedBlock: React.FC<{
   <div>
     <button
       onClick={onToggle}
+      aria-expanded={open}
       className="flex items-center gap-1 text-[10px] font-bold text-skin-muted hover:text-skin-text transition-colors"
       title={label}
     >
@@ -1390,6 +1392,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
                   <DockToggle
                     checked={!!config.eraseOnlyInsideBubble}
                     onChange={(v) => onConfigChange('eraseOnlyInsideBubble', v)}
+                    label={t(lang, 'editorEraseOnlyBubble')}
                   />
                 </span>
               </div>
@@ -1406,6 +1409,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
                       onConfigChange('freezeErasedBoxes', v);
                       onSyncEraseFreeze?.(scopedImages.map(img => img.id), v);
                     }}
+                    label={t(lang, 'editorFreezeErasedBoxes')}
                   />
                 </span>
               </div>

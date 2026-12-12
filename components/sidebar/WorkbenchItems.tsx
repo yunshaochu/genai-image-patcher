@@ -279,7 +279,7 @@ export const FullImageMaskRow: React.FC<{
           <div className="flex-1 flex flex-col gap-1 items-center">
              <span className="text-[9px] text-skin-muted uppercase">{t(config.language, 'fullAiOutput')}</span>
              <div 
-               className={`w-16 h-16 bg-skin-surface rounded border-2 border-dashed flex items-center justify-center overflow-hidden cursor-pointer outline-none transition-all relative group ${
+               className={`w-16 h-16 bg-skin-surface rounded border-2 border-dashed flex items-center justify-center overflow-hidden cursor-pointer focus-visible:ring-1 focus-visible:ring-skin-primary transition-all relative group ${
                  image.fullAiResultUrl ? 'border-emerald-400 bg-emerald-50/50' : 'border-skin-border hover:border-skin-primary'
                }`}
                tabIndex={0}
@@ -449,7 +449,7 @@ export const ManualPatchRow: React.FC<{
           >
              <span className="text-[9px] text-skin-muted uppercase">{t(lang, 'patchZone')}</span>
              <div 
-               className={`w-16 h-16 bg-skin-surface rounded border-2 border-dashed flex items-center justify-center overflow-hidden cursor-pointer outline-none transition-all relative group ${
+               className={`w-16 h-16 bg-skin-surface rounded border-2 border-dashed flex items-center justify-center overflow-hidden cursor-pointer focus-visible:ring-1 focus-visible:ring-skin-primary transition-all relative group ${
                  region.status === 'completed' ? 'border-emerald-400 bg-emerald-50/50' : 'border-skin-border hover:border-skin-primary focus:border-skin-primary focus:ring-1 focus:ring-skin-primary/50'
                }`}
                tabIndex={0}

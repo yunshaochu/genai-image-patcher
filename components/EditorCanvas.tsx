@@ -472,6 +472,9 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
         // Don't capture space if user is in an input
         const target = e.target as HTMLElement;
         if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
+        // Space on a focused button / dropdown / link belongs to that control
+        // (it activates it), and an open dialog owns the keyboard entirely.
+        if (target.closest?.('button, select, a[href], [role="dialog"]')) return;
         e.preventDefault();
         spaceHeldRef.current = true;
         if (viewportRef.current) viewportRef.current.style.cursor = 'grab';
@@ -1395,6 +1398,8 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
                             style={{ left: `${box.x}%`, top: `${box.y}%`, width: `${box.width}%`, height: `${box.height}%` }}>
                             <button data-restore-handle
                               className="absolute bg-rose-500 text-white rounded-full flex items-center justify-center text-[8px] leading-none pointer-events-auto hover:bg-rose-600 z-50"
+                              title="删除还原框"
+                              aria-label="删除还原框"
                               style={{
                                 top: -8 * invZoom,
                                 right: -8 * invZoom,
@@ -1407,6 +1412,8 @@ const EditorCanvas: React.FC<EditorCanvasProps> = React.memo(({
                             >✕</button>
                             <button data-restore-handle
                               className={`absolute rounded-full flex items-center justify-center text-[8px] leading-none pointer-events-auto z-50 ${box.inverse ? 'bg-blue-500 text-white hover:bg-blue-600' : 'bg-rose-500 text-white hover:bg-rose-600'}`}
+                              title="切换为反向还原"
+                              aria-label="切换为反向还原"
                               style={{
                                 bottom: -8 * invZoom,
                                 right: -8 * invZoom,

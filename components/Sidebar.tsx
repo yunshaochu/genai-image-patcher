@@ -352,6 +352,7 @@ const Sidebar: React.FC<SidebarProps> = ({
              <HelpTip text={t(lang, 'payloadInspectorTip')}>
                <button
                  onClick={onOpenPayloadInspector}
+                 aria-label={t(lang, 'payloadInspector')}
                  className="p-2 text-skin-muted hover:text-skin-primary hover:bg-skin-fill rounded-full transition-all"
                >
                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"></path></svg>

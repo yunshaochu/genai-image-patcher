@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Language } from '../types';
 import { t } from '../services/translations';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 import {
     PayloadRecord,
     PayloadTransform,
@@ -63,6 +64,9 @@ const PayloadInspector: React.FC<{ language: Language; onClose: () => void }> = 
     const [records, setRecords] = useState<PayloadRecord[]>(getPayloadRecords);
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+    const dialogRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
+    useDialogA11y(dialogRef, onClose);
 
     useEffect(() => subscribePayloadLog(() => setRecords(getPayloadRecords())), []);
 
@@ -74,10 +78,17 @@ const PayloadInspector: React.FC<{ language: Language; onClose: () => void }> = 
 
     return (
         <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="bg-skin-surface w-full max-w-3xl rounded-xl shadow-2xl flex flex-col border border-skin-border animate-in fade-in zoom-in-95">
+            <div
+                ref={dialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                tabIndex={-1}
+                className="bg-skin-surface w-full max-w-3xl rounded-xl shadow-2xl flex flex-col border border-skin-border animate-in fade-in zoom-in-95 outline-none"
+            >
                 <div className="p-4 border-b border-skin-border flex justify-between items-center">
-                    <h3 className="font-bold text-lg">{t(language, 'payloadInspector')}</h3>
-                    <button onClick={onClose} className="p-1 hover:bg-skin-fill rounded">✕</button>
+                    <h3 id={titleId} className="font-bold text-lg">{t(language, 'payloadInspector')}</h3>
+                    <button onClick={onClose} aria-label={t(language, 'close')} className="p-1 hover:bg-skin-fill rounded">✕</button>
                 </div>
 
                 {records.length === 0 ? (

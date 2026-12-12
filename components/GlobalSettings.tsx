@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
     AppConfig,
     Language,
@@ -20,6 +20,7 @@ import {
     createDefaultConfig,
 } from '../hooks/useConfig';
 import { EDITOR_TRANSLATION_PROMPT_TEMPLATE } from '../services/editorTranslate';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 
 /**
  * Global settings, laid out as one tab per module on a full page width.
@@ -58,6 +59,9 @@ const Toggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void; s
     onChange,
     size = 'md',
     disabled = false,
+    // 开关自己不带文字：可访问名由外层（SettingsCard / SubRow 的标题）通过
+    // aria-labelledby 传进来。
+    ...rest
 }) => (
     <label className={`relative inline-flex items-center ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}>
         <input
@@ -66,9 +70,10 @@ const Toggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void; s
             checked={checked}
             disabled={disabled}
             onChange={(e) => onChange(e.target.checked)}
+            {...rest}
         />
         <div
-            className={`bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary ${
+            className={`bg-gray-200 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-skin-primary peer-focus-visible:ring-offset-1 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary ${
                 size === 'md' ? 'w-11 h-6 after:h-5 after:w-5' : 'w-9 h-5 after:h-4 after:w-4'
             }`}
         />
@@ -82,18 +87,27 @@ const SubRow: React.FC<{
     desc?: string;
     help?: string;
     control?: React.ReactNode;
-}> = ({ title, desc, help, control }) => (
-    <div className="flex items-center justify-between gap-2">
-        <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-1.5">
-                <span className="text-xs font-medium text-skin-text">{title}</span>
-                {help && <HelpTip text={help} />}
+}> = ({ title, desc, help, control }) => {
+    const titleId = useId();
+    // 开关的可见文字在标题里、控件自己没有任何文本 —— 用 aria-labelledby 把
+    // 行标题接成它的可访问名（而不是逐个调用点手写 aria-label，标题改了名字
+    // 不会漏改）。
+    const labelledControl = React.isValidElement(control) && control.type === Toggle
+        ? React.cloneElement(control as React.ReactElement<{ 'aria-labelledby'?: string }>, { 'aria-labelledby': titleId })
+        : control;
+    return (
+        <div className="flex items-center justify-between gap-2">
+            <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-1.5">
+                    <span id={titleId} className="text-xs font-medium text-skin-text">{title}</span>
+                    {help && <HelpTip text={help} />}
+                </div>
+                {desc && <div className="text-[10px] text-skin-muted">{desc}</div>}
             </div>
-            {desc && <div className="text-[10px] text-skin-muted">{desc}</div>}
+            {labelledControl && <div className="shrink-0">{labelledControl}</div>}
         </div>
-        {control && <div className="shrink-0">{control}</div>}
-    </div>
-);
+    );
+};
 
 /** Greys out a card body whose master switch is off — the options stay visible
  *  (so you can see what turning it on buys) without being clickable. */
@@ -121,6 +135,9 @@ const GlobalSettings: React.FC<GlobalSettingsProps> = ({
     onClose,
 }) => {
     const lang = config.language;
+    const dialogRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
+    useDialogA11y(dialogRef, onClose);
 
     const [tab, setTab] = useState<SettingsTab>(() => {
         try {
@@ -224,10 +241,17 @@ const GlobalSettings: React.FC<GlobalSettingsProps> = ({
 
     return (
         <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="bg-skin-surface max-w-sm w-full rounded-xl shadow-2xl flex flex-col border border-skin-border animate-in fade-in zoom-in-95">
+            <div
+                ref={dialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                tabIndex={-1}
+                className="bg-skin-surface max-w-sm w-full rounded-xl shadow-2xl flex flex-col border border-skin-border animate-in fade-in zoom-in-95 outline-none"
+            >
                 <div className="p-4 border-b border-skin-border flex justify-between items-center">
-                    <h3 className="font-bold text-lg">{t(lang, 'globalSettings')}</h3>
-                    <button onClick={onClose} className="p-1 hover:bg-skin-fill rounded">✕</button>
+                    <h3 id={titleId} className="font-bold text-lg">{t(lang, 'globalSettings')}</h3>
+                    <button onClick={onClose} aria-label={t(lang, 'close')} className="p-1 hover:bg-skin-fill rounded">✕</button>
                 </div>
 
                 {/* Tabs */}

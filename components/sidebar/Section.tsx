@@ -1,5 +1,5 @@
 
-import React from 'react';
+import React, { useId } from 'react';
 
 export const Section: React.FC<{ 
   title: string; 
@@ -7,10 +7,13 @@ export const Section: React.FC<{
   isOpen?: boolean; 
   onToggle?: () => void 
 }> = ({ title, children, isOpen, onToggle }) => {
+  const panelId = useId();
   return (
     <div className="border border-skin-border rounded-xl bg-skin-surface shadow-sm transition-all hover:shadow-md mb-3">
       <button 
         onClick={onToggle}
+        aria-expanded={!!isOpen}
+        aria-controls={panelId}
         className={`w-full flex items-center justify-between px-4 py-3 bg-skin-fill/30 hover:bg-skin-fill transition-colors text-left ${isOpen ? 'rounded-t-xl' : 'rounded-xl'}`}
       >
         <span className="text-xs font-bold text-skin-muted uppercase tracking-wider">{title}</span>
@@ -24,7 +27,7 @@ export const Section: React.FC<{
         </svg>
       </button>
       {isOpen && (
-        <div className="p-4 border-t border-skin-border space-y-4 bg-skin-surface rounded-b-xl">
+        <div id={panelId} className="p-4 border-t border-skin-border space-y-4 bg-skin-surface rounded-b-xl">
           {children}
         </div>
       )}

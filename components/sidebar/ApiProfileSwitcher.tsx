@@ -273,6 +273,8 @@ export const ApiProfileSwitcher: React.FC<ApiProfileSwitcherProps> = ({
           disabled={!active}
           title={t(language, 'profileMenu')}
           aria-label={t(language, 'profileMenu')}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
           className={menuOpen
             ? 'w-6 h-6 shrink-0 rounded-md border border-skin-border bg-skin-surface text-skin-primary flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed'
             : iconButton}

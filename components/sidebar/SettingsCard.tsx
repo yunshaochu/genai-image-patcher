@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { HelpTip } from './HelpTip';
 
 interface SettingsCardProps {
@@ -39,10 +39,17 @@ export const SettingsCard: React.FC<SettingsCardProps> = ({
         ? 'border-skin-primary/40 bg-skin-primary/10 text-skin-primary'
         : 'border-skin-border text-skin-muted';
 
+    const titleId = useId();
+    // The header control (the on/off switch) carries no text of its own, so the
+    // card title becomes its accessible name.
+    const labelledAction = React.isValidElement(action)
+        ? React.cloneElement(action as React.ReactElement<{ 'aria-labelledby'?: string }>, { 'aria-labelledby': titleId })
+        : action;
+
     return (
         <section className="rounded-xl border border-skin-border bg-skin-surface p-3">
             <div className="flex items-center gap-1.5">
-                <span className="text-xs font-bold text-skin-text">{title}</span>
+                <span id={titleId} className="text-xs font-bold text-skin-text">{title}</span>
                 {/* Tip sits on the title itself, BEFORE the status chip: after
                     the chip it reads as if it explained the chip, and the chip
                     had pushed it ~90px away from the name it belongs to. */}
@@ -53,7 +60,7 @@ export const SettingsCard: React.FC<SettingsCardProps> = ({
                     </span>
                 )}
                 <div className="ml-auto shrink-0 flex items-center gap-2">
-                    {action}
+                    {labelledAction}
                 </div>
             </div>
 

@@ -563,11 +563,12 @@ export default function App() {
 
   // --- Handlers ---
   const handleUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
+    // input.files 是活引用：下面重置 value 会把它一起清空，所以必须先拷成数组。
+    const files: File[] = e.target.files ? Array.from(e.target.files as FileList) : [];
     // Reset value first so re-selecting the same file(s) still fires onChange.
     e.target.value = '';
-    if (files && files.length > 0) {
-      await addImageFiles(Array.from(files));
+    if (files.length > 0) {
+      await addImageFiles(files);
     }
   }, [addImageFiles]);
 
@@ -621,9 +622,12 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
         const target = e.target as HTMLElement;
-        // 焦点在输入框 / 可编辑区里时一律放行：Ctrl+A 在那儿是「选中该字段
-        // 的文字」，是正常编辑操作，不该被抢。
-        if (target.matches('input, textarea') || target.isContentEditable) return;
+        // 模态框开着时画布快捷键全部让位：焦点在对话框里，方向键 / 删除键 /
+        // Ctrl+A 都属于它（这个监听器注册得比对话框的早，抢在它前面）。
+        if (document.querySelector('[role="dialog"]')) return;
+        // 焦点在输入框 / 下拉 / 可编辑区里时一律放行：Ctrl+A 在那儿是「选中该
+        // 字段的文字」、方向键是改下拉的选项，都是正常编辑操作，不该被抢。
+        if (target.matches('input, textarea, select') || target.isContentEditable) return;
         // Ctrl+A：**无条件拦掉浏览器的「全选网页文字」**（应用界面里选中页面文字
         // 没有任何意义，还盖住画布）。拦截之后再决定要不要选框 —— 编辑器编辑页
         // 顺手全选本页所有框，其它视图只拦截、不做事。
@@ -1621,10 +1625,10 @@ export default function App() {
         {/* Global error toast — inside the canvas column so it centres over the
             visible canvas rather than over the dock. */}
         {errorMsg && (
-            <div className="absolute bottom-8 left-1/2 -translate-x-1/2 bg-rose-500 text-white px-4 py-2 rounded-lg shadow-lg text-sm font-medium animate-in fade-in slide-in-from-bottom-4 flex items-center gap-2 z-50">
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+            <div role="alert" className="absolute bottom-8 left-1/2 -translate-x-1/2 bg-rose-500 text-white px-4 py-2 rounded-lg shadow-lg text-sm font-medium animate-in fade-in slide-in-from-bottom-4 flex items-center gap-2 z-50">
+                <svg aria-hidden="true" className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
                 {errorMsg}
-                <button onClick={() => setErrorMsg(null)} className="ml-2 opacity-80 hover:opacity-100">✕</button>
+                <button onClick={() => setErrorMsg(null)} aria-label={t(config.language, 'close')} className="ml-2 opacity-80 hover:opacity-100">✕</button>
             </div>
         )}
         </div>

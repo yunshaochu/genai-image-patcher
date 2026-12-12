@@ -1,7 +1,8 @@
 
-import React, { useEffect, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { t, translations } from '../services/translations';
 import { Language } from '../types';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 
 type TKey = keyof typeof translations['en'];
 
@@ -171,13 +172,11 @@ const HelpModal: React.FC<HelpModalProps> = ({ onClose, language, initialTopicId
     );
     const active = TOPICS.find(topic => topic.id === activeId) ?? TOPICS[0];
 
-    // Esc closes the sheet — the panel is tall enough that hunting for the
-    // button is busywork.
-    useEffect(() => {
-        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [onClose]);
+    const dialogRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
+    // Esc 关闭 + 焦点进框 / 框内循环 / 关闭后还给触发按钮（面板很高，找关闭按钮
+    // 是件苦差事，所以 Esc 必须管用）。
+    useDialogA11y(dialogRef, onClose);
 
     return (
         <div
@@ -185,7 +184,12 @@ const HelpModal: React.FC<HelpModalProps> = ({ onClose, language, initialTopicId
             onClick={onClose}
         >
             <div
-                className="bg-skin-surface w-full max-w-4xl h-[min(660px,88vh)] rounded-2xl shadow-2xl flex border border-skin-border overflow-hidden animate-in zoom-in-95 duration-200"
+                ref={dialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                tabIndex={-1}
+                className="bg-skin-surface w-full max-w-4xl h-[min(660px,88vh)] rounded-2xl shadow-2xl flex border border-skin-border overflow-hidden animate-in zoom-in-95 duration-200 outline-none"
                 onClick={(e) => e.stopPropagation()}
             >
                 {/* Navigation rail — one card per workflow, never a tab strip:
@@ -194,7 +198,7 @@ const HelpModal: React.FC<HelpModalProps> = ({ onClose, language, initialTopicId
                     <div className="px-5 pt-5 pb-4 border-b border-skin-border">
                         <div className="flex items-center gap-2">
                             <span className="w-6 h-6 rounded-lg bg-skin-primary text-skin-primary-fg text-[11px] font-black flex items-center justify-center">?</span>
-                            <h3 className="font-bold text-sm text-skin-text truncate">{t(language, 'helpTitle')}</h3>
+                            <h3 id={titleId} className="font-bold text-sm text-skin-text truncate">{t(language, 'helpTitle')}</h3>
                         </div>
                         <p className="mt-2 text-[10px] leading-relaxed text-skin-muted">{t(language, 'helpSubtitle')}</p>
                     </div>

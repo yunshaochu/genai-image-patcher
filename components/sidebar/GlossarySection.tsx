@@ -57,15 +57,16 @@ const loadOpen = (): boolean => {
   try { return localStorage.getItem(OPEN_STORAGE_KEY) !== '0'; } catch { return true; }
 };
 
-const MiniToggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void }> = ({ checked, onChange }) => (
+const MiniToggle: React.FC<{ checked: boolean; onChange: (value: boolean) => void; label: string }> = ({ checked, onChange, label }) => (
   <label className="relative inline-flex items-center cursor-pointer shrink-0">
     <input
       type="checkbox"
       className="sr-only peer"
       checked={checked}
+      aria-label={label}
       onChange={(e) => onChange(e.target.checked)}
     />
-    <div className="w-8 h-[18px] bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:bg-skin-primary" />
+    <div className="w-8 h-[18px] bg-gray-200 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-skin-primary peer-focus-visible:ring-offset-1 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:bg-skin-primary" />
   </label>
 );
 
@@ -228,6 +229,7 @@ const TermRow: React.FC<{
     <div className="border border-skin-border rounded-lg overflow-hidden">
       <button
         onClick={onToggle}
+        aria-expanded={expanded}
         className="w-full flex items-center gap-1 px-1.5 py-1 bg-skin-fill/40 hover:bg-skin-fill text-left transition-colors"
       >
         <svg
@@ -403,6 +405,7 @@ export const GlossarySection: React.FC<GlossarySectionProps> = React.memo(({
       {/* Tab 头：始终可见，点击展开/收起。 */}
       <button
         onClick={() => setOpen(o => !o)}
+        aria-expanded={open}
         className="flex items-center gap-1.5 px-3 py-1.5 w-full text-left hover:bg-skin-fill/60 transition-colors"
       >
         <svg
@@ -535,14 +538,14 @@ export const GlossarySection: React.FC<GlossarySectionProps> = React.memo(({
                 <span className="text-[10px] text-skin-text truncate">{t(lang, 'glossaryAutoUnify')}</span>
                 <HelpTip text={t(lang, 'glossaryAutoUnifyDesc')} />
               </div>
-              <MiniToggle checked={autoUnify} onChange={(v) => onConfigChange('glossaryAutoUnify', v)} />
+              <MiniToggle checked={autoUnify} onChange={(v) => onConfigChange('glossaryAutoUnify', v)} label={t(lang, 'glossaryAutoUnify')} />
             </div>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1 min-w-0">
                 <span className="text-[10px] text-skin-text truncate">{t(lang, 'glossaryAutoAiSelect')}</span>
                 <HelpTip text={t(lang, 'glossaryAutoAiSelectDesc')} />
               </div>
-              <MiniToggle checked={autoAiSelect} onChange={(v) => onConfigChange('glossaryAutoAiSelect', v)} />
+              <MiniToggle checked={autoAiSelect} onChange={(v) => onConfigChange('glossaryAutoAiSelect', v)} label={t(lang, 'glossaryAutoAiSelect')} />
             </div>
           </div>
         </div>

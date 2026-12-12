@@ -110,6 +110,67 @@ body {
   --checker-2: transparent;
 }
 
+/* --- Enter animations ---------------------------------------------------
+ * The `animate-in` family (tailwindcss-animate) is used across the components
+ * but the plugin was never installed, so every one of those classes was a
+ * no-op. These are hand-written so no dependency is needed — they only cover
+ * the variants this project actually uses; if you start using another one
+ * (e.g. `animate-out`, `fade-out`, `slide-in-from-left-2`) ADD IT HERE or it
+ * will silently do nothing again.
+ *
+ * Order matters: `.animate-in` seeds the `--tw-enter-*` defaults, so it must
+ * stay ABOVE the modifier classes that override them (same specificity, later
+ * wins). `duration-*` is a core Tailwind utility that only sets
+ * transition-duration, so the animation length is paired here instead.
+ * ---------------------------------------------------------------------- */
+@keyframes enter {
+  from {
+    opacity: var(--tw-enter-opacity, 1);
+    transform: translate3d(var(--tw-enter-translate-x, 0), var(--tw-enter-translate-y, 0), 0)
+      scale3d(var(--tw-enter-scale, 1), var(--tw-enter-scale, 1), var(--tw-enter-scale, 1));
+  }
+}
+
+.animate-in {
+  animation-name: enter;
+  animation-duration: var(--tw-enter-duration, 150ms);
+  --tw-enter-opacity: 1;
+  --tw-enter-scale: 1;
+  --tw-enter-translate-x: 0;
+  --tw-enter-translate-y: 0;
+}
+
+.fade-in { --tw-enter-opacity: 0; }
+.zoom-in-95 { --tw-enter-scale: 0.95; }
+.slide-in-from-top-1 { --tw-enter-translate-y: -0.25rem; }
+.slide-in-from-top-2 { --tw-enter-translate-y: -0.5rem; }
+.slide-in-from-top-3 { --tw-enter-translate-y: -0.75rem; }
+.slide-in-from-top-4 { --tw-enter-translate-y: -1rem; }
+.slide-in-from-bottom-4 { --tw-enter-translate-y: 1rem; }
+.slide-in-from-right-4 { --tw-enter-translate-x: 1rem; }
+.slide-in-from-right-8 { --tw-enter-translate-x: 2rem; }
+
+.animate-in.duration-150 { --tw-enter-duration: 150ms; }
+.animate-in.duration-200 { --tw-enter-duration: 200ms; }
+
+/* Indeterminate run progress: the bar is 2/3 of its track, so it has to travel
+ * past +150% of its own width to leave the visible area on the right. */
+@keyframes progress-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(150%); }
+}
+
+.animate-progress-indeterminate {
+  animation: progress-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-in,
+  .animate-progress-indeterminate {
+    animation: none;
+  }
+}
+
 /* Utilities */
 ::-webkit-scrollbar {
   width: 6px;
@@ -121,6 +182,17 @@ body {
 ::-webkit-scrollbar-thumb {
   background: var(--color-border);
   border-radius: 3px;
+}
+
+/* Themed scrollbar for the panels. The global rules above already size every
+ * scrollbar; this adds the hover state and the standard (Firefox) properties,
+ * which the `custom-scrollbar` class was written for but never got. */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-muted);
 }
 
 .bg-checkerboard {
