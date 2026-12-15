@@ -665,8 +665,17 @@ def erase():
                           f'in {elapsed:.0f}ms')
                     stats = None
                 else:
-                    m = detect_text_mask(img, kind, text_mask=text_mask)
-                    if not m.any():
+                    full_box = request.form.get('full_box') in ('1', 'true', 'yes')
+                    # 整块掩码（逐框 FLUX 恒定如此；「整页只擦框内」也走这一档）：
+                    # 前端发来的掩码就是「擦哪儿」的最终答案，直接用，不再与泛洪
+                    # 洞检测取并集 —— 并集只会把框外的字也拉进来（整页时还会白跑
+                    # 一次整页泛洪）。非整块掩码照旧走洞检测兜底（CTD 漏掉的省略号 /
+                    # 小注音靠它补，见 erase.detect_text_mask 的注释）。
+                    if full_box and text_mask is not None:
+                        m = text_mask
+                    else:
+                        m = detect_text_mask(img, kind, text_mask=text_mask)
+                    if m is None or not m.any():
                         out, stats = img, None
                     else:
                         # 取色要在擦除之前量（inpaint 之后笔画像素就没了）。FLUX 路径

@@ -146,6 +146,8 @@ const DEFAULT_CONFIG: AppConfig = {
   detectionSkipManualOnlyPages: false,
   // 文字掩码精准擦除默认关：开后端要多加载一个分割模型，检测变慢。
   detectionTextMask: false,
+  // 翻译前自动补检测默认关：维持「先手动检测、筛框，再翻译」的既有流程。
+  translateAutoDetectBubbles: false,
   
   // Manga Module Defaults
   enableMangaMode: false,
@@ -164,6 +166,12 @@ const DEFAULT_CONFIG: AppConfig = {
   fluxCanvas: 512,
   // 整页擦除默认关（行为变化大：点一个框 = 全页文字都擦）。只对 FLUX 生效。
   eraseWholePage: false,
+  // 「整页只擦框内」默认关（整页默认不传掩码，整张都交给模型重画）。只对整页擦除生效。
+  eraseWholePageBoxes: false,
+  // 「框外涂白」默认关（模型看不到框外 = 白底对话框保得住，但自由文字只会涂白）。
+  eraseWholePageWhiteOutside: false,
+  // 框外保留多少 px 原图：默认 0（框外一个像素原图都不留），范围 0~64。
+  eraseWholePageKeepRing: 0,
   
   // New Logic Toggle
   useFullImageMasking: false,
@@ -344,6 +352,24 @@ export function useConfig() {
             migratedConfig.eraseWholePage = false;
         }
 
+        // 「整页只擦框内」：存量配置一律关闭（默认整页不传掩码）
+        if (typeof migratedConfig.eraseWholePageBoxes !== 'boolean') {
+            migratedConfig.eraseWholePageBoxes = false;
+        }
+
+        // 「框外涂白」：存量配置一律关闭
+        if (typeof migratedConfig.eraseWholePageWhiteOutside !== 'boolean') {
+            migratedConfig.eraseWholePageWhiteOutside = false;
+        }
+
+        // 框外保留原图的像素数：存量配置缺失 / 越界 / 非数字 → 0（范围 0~64）
+        const ring = migratedConfig.eraseWholePageKeepRing;
+        if (typeof ring !== 'number' || !Number.isFinite(ring)) {
+            migratedConfig.eraseWholePageKeepRing = 0;
+        } else {
+            migratedConfig.eraseWholePageKeepRing = Math.min(64, Math.max(0, Math.round(ring)));
+        }
+
         // FLUX 画布档位：存量配置里没有这个键（功能未发布过）或值不在档位表里 → 512
         if (!(FLUX_CANVAS_TIERS as readonly number[]).includes(migratedConfig.fluxCanvas)) {
             migratedConfig.fluxCanvas = 512;
@@ -470,6 +496,11 @@ export function useConfig() {
         // 检测保持原速度）。
         if (typeof migratedConfig.detectionTextMask === 'undefined') {
             migratedConfig.detectionTextMask = false;
+        }
+
+        // 翻译前自动补检测：老配置没有 → false（翻译前必须手动检测，维持旧行为）。
+        if (typeof migratedConfig.translateAutoDetectBubbles === 'undefined') {
+            migratedConfig.translateAutoDetectBubbles = false;
         }
 
         // 提示词模块拆分「翻译 / 擦除 / 自定义」后，全局提示词只保留不变量。

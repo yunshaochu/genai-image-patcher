@@ -104,6 +104,12 @@ interface EraseOptions {
    * 超时跟着档位放大（见 fluxTimeoutMs）。
    */
   canvas?: number;
+  /**
+   * FLUX 掩码膨胀（后端 `flux_dilate`，默认 17 = 17×17 椭圆核，每侧约 8px）。
+   * 省略 = 用后端默认值。「整页 + 框外涂白」传 0：掩码严格等于框矩形，框外保留的
+   * 那一圈原图才是模型看得见的上下文（膨胀会把它划进重画区吃掉）。
+   */
+  fluxDilate?: number;
 }
 
 /**
@@ -224,6 +230,9 @@ export const eraseTextInCanvasViaBackend = async (
   if (options.engine === 'flux') form.append('engine', 'flux');
   if (options.engine === 'flux' && options.canvas) {
     form.append('flux_canvas', String(options.canvas));
+  }
+  if (options.engine === 'flux' && options.fluxDilate !== undefined) {
+    form.append('flux_dilate', String(options.fluxDilate));
   }
   // 头铁开关：没它时后端在没有 CUDA 的机器上直接 503（见 server/app.py）。
   if (options.engine === 'flux' && options.allowCpu) form.append('allow_cpu', '1');

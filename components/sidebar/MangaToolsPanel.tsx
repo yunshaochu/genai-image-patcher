@@ -35,6 +35,8 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
 }) => {
     const lang = config.language;
     const [showDetectTuning, setShowDetectTuning] = useState(false);
+    /** 擦除引擎的「高级设置」折叠（无 CUDA 仍用 CPU / 只擦框内），默认收起。 */
+    const [eraseAdvOpen, setEraseAdvOpen] = useState(false);
     const showDetection = config.enableBubbleDetection;
     const showEditor = config.enableManualEditor;
 
@@ -75,6 +77,25 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                                 </>
                             )}
                         </button>
+                    </div>
+
+                    {/* 「翻译前自动补检测」：管的是页级翻译按钮的行为（见 AppConfig
+                        .translateAutoDetectBubbles），不是检测参数，所以放在按钮
+                        下方、折叠的高级参数之外 —— 随时能看到它开着没有。 */}
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                            <span className="truncate">{t(lang, 'translateAutoDetectBubbles')}</span>
+                            <HelpTip text={t(lang, 'translateAutoDetectBubblesDesc')} />
+                        </span>
+                        <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                            <input
+                                type="checkbox"
+                                className="sr-only peer"
+                                checked={!!config.translateAutoDetectBubbles}
+                                onChange={(e) => onChange('translateAutoDetectBubbles', e.target.checked)}
+                            />
+                            <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
+                        </label>
                     </div>
 
                     <button
@@ -262,7 +283,6 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                     </div>
                     {config.eraseEngine !== 'local' && (
                         <>
-                            <p className="text-[9px] text-skin-muted mt-1 italic">{t(lang, 'eraseEngineFluxTip')}</p>
                             {/* FLUX 画布档位：画布越大越清晰，也越慢越吃显存（见 FLUX_CANVAS_TIERS） */}
                             <div className="flex items-center justify-between gap-2 mt-1.5">
                                 <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
@@ -279,34 +299,111 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                                     ))}
                                 </select>
                             </div>
-                            {/* 头铁开关：默认关着时，没有 CUDA 的机器上后端直接 503 */}
-                            <label className="flex items-start gap-1.5 mt-1.5 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    className="mt-0.5 shrink-0 cursor-pointer"
-                                    checked={!!config.fluxAllowCpu}
-                                    onChange={(e) => onChange('fluxAllowCpu', e.target.checked)}
-                                />
-                                <span className="text-[9px] text-skin-muted leading-tight">{t(lang, 'eraseEngineFluxAllowCpu')}</span>
-                            </label>
-                            {/* 整页擦除：只在纯 FLUX 引擎下可用（混合要按框路由本地 / FLUX） */}
-                            {config.eraseEngine === 'flux' && (
-                                <div className="flex items-center justify-between gap-2 mt-2">
-                                    <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
-                                        <span className="truncate">{t(lang, 'eraseWholePage')}</span>
-                                        <HelpTip text={t(lang, 'eraseWholePageDesc')} />
-                                    </span>
-                                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                                        <input
-                                            type="checkbox"
-                                            className="sr-only peer"
-                                            checked={!!config.eraseWholePage}
-                                            onChange={(e) => onChange('eraseWholePage', e.target.checked)}
-                                        />
-                                        <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
-                                    </label>
-                                </div>
+                            {/* 整页擦除：FLUX 与混合都可用（混合只有归 FLUX 的复杂框走整页） */}
+                            {config.eraseEngine !== 'local' && (
+                                <>
+                                    <div className="flex items-center justify-between gap-2 mt-2">
+                                        <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                                            <span className="truncate">{t(lang, 'eraseWholePage')}</span>
+                                            <HelpTip text={t(lang, 'eraseWholePageDesc')} />
+                                        </span>
+                                        <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                                            <input
+                                                type="checkbox"
+                                                className="sr-only peer"
+                                                checked={!!config.eraseWholePage}
+                                                onChange={(e) => onChange('eraseWholePage', e.target.checked)}
+                                            />
+                                            <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
+                                        </label>
+                                    </div>
+                                    {/* 子开关：框外涂白（推荐）。只擦框内折进了下面的「高级设置」。 */}
+                                    {config.eraseWholePage && (
+                                        <>
+                                            <div className="flex items-center justify-between gap-2 mt-1.5 pl-3">
+                                                <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
+                                                    <span className="truncate">{t(lang, 'eraseWholePageWhiteOutside')}</span>
+                                                    <HelpTip text={t(lang, 'eraseWholePageWhiteOutsideDesc')} />
+                                                </span>
+                                                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="sr-only peer"
+                                                        checked={!!config.eraseWholePageWhiteOutside}
+                                                        onChange={(e) => onChange('eraseWholePageWhiteOutside', e.target.checked)}
+                                                    />
+                                                    <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
+                                                </label>
+                                            </div>
+                                            {/* 框外保留一圈原图（0~64px）：给 AI 一点真实像素当线索 */}
+                                            {config.eraseWholePageWhiteOutside && (
+                                                <div className="pl-3 mt-1">
+                                                    <div className="flex justify-between text-[10px] text-skin-muted mb-1">
+                                                        <span className="flex items-center gap-1 min-w-0">
+                                                            <span className="truncate">{t(lang, 'eraseWholePageKeepRing')}</span>
+                                                            <HelpTip text={t(lang, 'eraseWholePageKeepRingDesc')} />
+                                                        </span>
+                                                        <span className="font-mono text-skin-primary shrink-0">{config.eraseWholePageKeepRing ?? 0}px</span>
+                                                    </div>
+                                                    <input
+                                                        type="range" min="0" max="64" step="1"
+                                                        value={config.eraseWholePageKeepRing ?? 0}
+                                                        onChange={(e) => onChange('eraseWholePageKeepRing', Number(e.target.value))}
+                                                        className="w-full h-1 bg-skin-border rounded-lg appearance-none cursor-pointer accent-skin-primary"
+                                                    />
+                                                </div>
+                                            )}
+                                        </>
+                                    )}
+                                </>
                             )}
+                            {/* 高级设置：平时折叠（无 CUDA 仍用 CPU / 只擦框内）。折叠行上留一个
+                                圆点，免得用户忘了里面还有开关开着。 */}
+                            <div className="mt-2">
+                                <button
+                                    onClick={() => setEraseAdvOpen(o => !o)}
+                                    aria-expanded={eraseAdvOpen}
+                                    className="flex items-center gap-1 text-[10px] font-bold text-skin-muted hover:text-skin-text transition-colors"
+                                    title={t(lang, 'eraseEngineAdvanced')}
+                                >
+                                    <svg className={`w-3 h-3 transition-transform ${eraseAdvOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
+                                    <span>{t(lang, 'eraseEngineAdvanced')}</span>
+                                    {(config.fluxAllowCpu || (config.eraseWholePage && config.eraseWholePageBoxes)) && (
+                                        <span className="w-1.5 h-1.5 rounded-full bg-skin-primary" />
+                                    )}
+                                </button>
+                                {eraseAdvOpen && (
+                                    <div className="mt-1.5 p-2 rounded-lg border border-skin-border bg-skin-fill/30 space-y-1.5">
+                                        {/* 头铁开关：默认关着时，没有 CUDA 的机器上后端直接 503 */}
+                                        <label className="flex items-start gap-1.5 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                className="mt-0.5 shrink-0 cursor-pointer"
+                                                checked={!!config.fluxAllowCpu}
+                                                onChange={(e) => onChange('fluxAllowCpu', e.target.checked)}
+                                            />
+                                            <span className="text-[9px] text-skin-muted leading-tight">{t(lang, 'eraseEngineFluxAllowCpu')}</span>
+                                        </label>
+                                        {config.eraseWholePage && (
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="text-[9px] text-skin-muted flex items-center gap-1 min-w-0">
+                                                    <span className="truncate">{t(lang, 'eraseWholePageBoxes')}</span>
+                                                    <HelpTip text={t(lang, 'eraseWholePageBoxesDesc')} />
+                                                </span>
+                                                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="sr-only peer"
+                                                        checked={!!config.eraseWholePageBoxes}
+                                                        onChange={(e) => onChange('eraseWholePageBoxes', e.target.checked)}
+                                                    />
+                                                    <div className="bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:transition-all peer-checked:bg-skin-primary w-9 h-5 after:h-4 after:w-4" />
+                                                </label>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
                         </>
                     )}
                 </div>

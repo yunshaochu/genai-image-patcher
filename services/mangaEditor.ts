@@ -478,13 +478,13 @@ export const eraseRegionRoi = async (
   const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
 
   // 「混合」引擎：先跑一次 dry-run 判据（只看底色泛洪，与掩码无关），复杂背景交给
-  // FLUX、平底留给本地。判不出来（后端离线 / 老后端）按平底处理。
+  // FLUX、平底留给本地。判不出来（后端离线 / 老后端）按平底处理。整页擦除的掩码
+  // 规划用的是同一份判据（assessHybridRoute），两边不会各判各的。
   let effective: 'local' | 'flux' = engine === 'flux' ? 'flux' : 'local';
-  if (engine === 'hybrid' && pythonBackendUrl) {
-    const probe = await prepareEraseRoi(source, region, {
-      imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk: false, wholeBox: false,
+  if (engine === 'hybrid') {
+    const verdict = await assessHybridRoute(source, region, {
+      imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask,
     });
-    const verdict = await assessEraseViaBackend(probe.canvas, pythonBackendUrl, kind, {});
     if (verdict?.verdict === 'complex') effective = 'flux';
   }
   // 整块擦除是 FLUX 那一路的固定行为：不用掩码圈字，框 bbox 整格都算「要擦」。
@@ -559,6 +559,35 @@ export const assessRegionErase = async (
     imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk: false,
   });
   return assessEraseViaBackend(canvas, pythonBackendUrl, kind, { maskPng });
+};
+
+/**
+ * 「混合」引擎的路由判据：这一格交给 FLUX（complex）还是本地（flat）。
+ *
+ * 逐框擦除（eraseRegionRoi）与「整页擦除」的掩码规划（useMangaEditor 的
+ * ensurePageErased）**共用这一份** —— 两边判得不一样，要么平底框被整页结果顶掉
+ * 路由（拿到 FLUX 的软结果），要么复杂框被漏在整页掩码外。
+ *
+ * 判不出来（后端离线 / 老后端）返回 null，调用方按平底处理（走本地）。
+ */
+export const assessHybridRoute = async (
+  source: CanvasImageSource,
+  region: Region,
+  options: {
+    imgW: number;
+    imgH: number;
+    contextBubbles?: Region[];
+    pythonBackendUrl?: string;
+    useTextMask?: boolean;
+  }
+): Promise<EraseAssessment | null> => {
+  if (!options.pythonBackendUrl) return null;
+  const { imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask = false } = options;
+  const kind = eraseKindOf(region, contextBubbles, imgW, imgH);
+  const probe = await prepareEraseRoi(source, region, {
+    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk: false, wholeBox: false,
+  });
+  return assessEraseViaBackend(probe.canvas, pythonBackendUrl, kind, {});
 };
 
 /** 只量墨色、不改画面：给「检测没给色、也没走过擦除」的框做后台补色。
@@ -666,25 +695,83 @@ export const buildErasedPageCanvas = async (
 export interface PageEraseResult {
   canvas: HTMLCanvasElement;
   key: string;
+  /**
+   * 「整页只擦框内」时，这一次的方块掩码盖住了哪些擦除矩形（源图像素坐标）。
+   * undefined = 无掩码整页：整页都被重画过，任意几何都有效。
+   */
+  covered?: PxRect[];
+  /**
+   * 这一次整页**是替哪些框跑的**（混合引擎：只有 dry-run 判成 complex 的框）。
+   * 不在名单里的框一律逐框擦 —— 掩码里没有它，而且它多半是平底框，该走本地。
+   * undefined = 纯 FLUX：凡是盖住的框都可以裁。
+   */
+  pageRegionIds?: Set<string>;
 }
 
+/**
+ * 一格怎么取整页底图（见 compositeRegionPatch 的 `opts.ensurePageBase`）。
+ *  - `page`      这一格从整页结果里裁；
+ *  - `uncovered` 整页结果的方块掩码里没有这一格当前的擦除矩形（框被拖动 / 新增 /
+ *                解冻）—— 那块根本没被重画，裁出来是原文，绝不能当擦除底图，
+ *                退回逐框擦这一格；
+ *  - `null`      整页没跑成（失败 / 超时 / 被中断），这一格按「没擦成」处理。
+ */
+export type PageBaseResult =
+  | { kind: 'page'; key: string; canvas: HTMLCanvasElement }
+  | { kind: 'uncovered' };
+
+/**
+ * 整页方块掩码盖没盖住这一格**当前**的擦除矩形。
+ *
+ * 掩码是各框矩形的并集，所以判据是「这一格的擦除矩形整个落在其中一块里」。
+ * 刻意保守：落在两块拼起来的区域里也算没盖住 —— 那只是多擦一次这一格，
+ * 而误判成盖住会把没重画过的原文当擦除底图（原文 + 译文叠字）。
+ */
+export const pageMaskCovers = (
+  covered: PxRect[],
+  region: Region,
+  contextBubbles: Region[] | undefined,
+  imgW: number,
+  imgH: number
+): boolean => {
+  const r = resolveEraseRect(region, contextBubbles, imgW, imgH);
+  return covered.some(c =>
+    r.x >= c.x && r.y >= c.y && r.x + r.w <= c.x + c.w && r.y + r.h <= c.y + c.h);
+};
+
 /** 整页擦除结果的缓存键：只跟「这一页的像素从哪来」有关 —— 无掩码结果与几何 /
- *  掩码都无关，放进去只会白白失效。 */
+ *  掩码都无关，放进去只会白白失效。方块掩码模式只记一个开关位：框变了不换键
+ *  （换键 = 每次拖框都重跑整页），而是靠 PageEraseResult.covered 逐格判有没有盖住。
+ *  引擎与「框外涂白」也要进键：混合的掩码只含复杂框，涂白改的是输入图，都不能互相冒充。 */
 export const pageEraseKey = (
   imageId: string,
   appliedAsOriginal: boolean | undefined,
   previewUrl: string | undefined,
-  fluxCanvas = 512
-): string => `${imageId}|${appliedAsOriginal ? 'applied' : 'src'}|${previewUrl ?? ''}|c${fluxCanvas}`;
+  fluxCanvas = 512,
+  boxMask = false,
+  engine: EraseEngine = 'flux',
+  whiteOutside = false,
+  keepRing = 0
+): string => `${imageId}|${appliedAsOriginal ? 'applied' : 'src'}|${previewUrl ?? ''}|c${fluxCanvas}${boxMask ? '|b1' : ''}${engine === 'hybrid' ? '|h1' : ''}${whiteOutside ? '|w1' : ''}${keepRing > 0 ? `|r${keepRing}` : ''}`;
 
 /**
- * 「整页擦除」（AppConfig.eraseWholePage）：把整张图交给 FLUX 擦一遍，**不传掩码**
- * —— 后端送进 pipeline 的掩码全白，整张输入都由模型重画；而模型始终以原图 latent
- * 为条件（见 flux_inpaint_pipeline.py），所以它看得见原图、自己把字擦掉。实测比
- * 带掩码干净得多。
+ * 「整页擦除」（AppConfig.eraseWholePage）：把整张图交给 FLUX 擦一遍。输入图与掩码
+ * 各有两个开关，组合起来决定模型看得见什么、要重画哪儿：
+ *
+ *  - `boxMask`（AppConfig.eraseWholePageBoxes，进阶选项，默认关）：掩码 = `boxRects`
+ *    整块涂白的并集，模型只重画框内，框外一律保留原像素（见 flux_erase.erase_roi 的
+ *    merged）。后端靠 full_box=1 直接采用这张掩码，不再与泛洪洞检测取并集（否则框外
+ *    的字会被拉进掩码）。关掉 = **不传掩码**，整张输入都交给模型重画（模型始终以原图
+ *    latent 为条件，看得见原图、自己把字擦掉；实测比带掩码干净得多）。贴回只取框
+ *    bbox，所以这一档对最终画面基本没有可见影响，开着 `whiteOutside` 时尤其如此。
+ *  - `whiteOutside`（AppConfig.eraseWholePageWhiteOutside）：**输入图**在 `boxRects`
+ *    之外整片涂白，只保留框内的原图图案。模型因此看不到框外的画面，也没有背景可抄，
+ *    白底对话框不会被它填成背景；代价是自由文字 / 网点背景没有参考，模型只会涂白。
  *
  * 返回与 source 同尺寸的干净整页；调用方只取框 bbox 那一块当擦除底图，框外保留
- * 原图（见 compositeRegionPatch 的 `opts.ensurePageBase`）。
+ * 原图（见 compositeRegionPatch 的 `opts.ensurePageBase`）。只要用了 boxRects（掩码
+ * 或涂白），结果就只在 `covered` 盖住的矩形里有信息 —— 框被拖动后新位置不在里面，
+ * 那一格必须重擦。
  *
  * 喂法固定为「整页缩放」：整页缩进 FLUX 画布一次跑完（默认 512，约 5 秒/页；档位见
  * AppConfig.fluxCanvas），代价是画布比页面小的时候框内是放大回来的，会发软。
@@ -701,11 +788,34 @@ export const erasePageCanvas = async (
     allowCpu?: boolean;
     /** FLUX 画布边长（见 AppConfig.fluxCanvas）。省略 = 512。 */
     fluxCanvas?: number;
+    /**
+     * 参与本次整页的框的擦除矩形（**源图像素坐标**，一般是 resolveEraseRect）。
+     * `boxMask` / `whiteOutside` 任一打开时必填。
+     */
+    boxRects?: PxRect[];
+    /** 掩码是否用 `boxRects` 整块涂白（false = 不传掩码，整页重画）。 */
+    boxMask?: boolean;
+    /** 输入图在 `boxRects` 之外涂白，只保留框内原图。 */
+    whiteOutside?: boolean;
+    /**
+     * 框外保留多少 px 原图（AppConfig.eraseWholePageKeepRing，0~64，默认 0）。
+     * 只在 `whiteOutside` 下有意义：**保留区**比掩码矩形外扩这么多 px，掩码不动 ——
+     * 那一圈是模型看得见的已知上下文（气泡 / 对话框的轮廓靠它才认得出来），扩掩码
+     * 则模型看不见，等于白扩。0 = 和以前一样，框外一个像素原图都不留。
+     */
+    keepRing?: number;
+    /** 这次整页是替哪些框跑的（混合引擎：只有判成 complex 的框）。省略 = 纯 FLUX。 */
+    boxRegionIds?: string[];
+    /** 发起这次整页的引擎，只用于缓存键（混合与纯 FLUX 的掩码范围不同）。 */
+    engine?: EraseEngine;
   }
 ): Promise<PageEraseResult | null> => {
   const { imageId, appliedAsOriginal, previewUrl, pythonBackendUrl, allowCpu = false,
-    fluxCanvas = 512 } = options;
+    fluxCanvas = 512, boxRects, boxMask = false, whiteOutside = false, keepRing = 0,
+    boxRegionIds, engine = 'flux' } = options;
   if (!pythonBackendUrl) return null;
+  // 用了框矩形却一个框都没有：没什么可擦的，别白发一次整页请求。
+  if ((boxMask || whiteOutside) && (!boxRects || boxRects.length === 0)) return null;
 
   const srcW = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
   const srcH = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
@@ -721,13 +831,51 @@ export const erasePageCanvas = async (
   work.height = workH;
   const wctx = work.getContext('2d');
   if (!wctx) return null;
-  wctx.drawImage(source, 0, 0, workW, workH);
+  if (whiteOutside && boxRects) {
+    // 框外整片涂白，框内逐块把原图搬进来（不用 evenodd 填充：框会互相重叠，重叠处
+    // 会被奇偶规则涂掉）。keepRing > 0 时保留区比掩码矩形外扩这么多 px（掩码不动）。
+    wctx.fillStyle = '#fff';
+    wctx.fillRect(0, 0, workW, workH);
+    const k = Math.max(0, Math.round(keepRing));
+    for (const r of boxRects) {
+      const x = Math.max(0, r.x - k);
+      const y = Math.max(0, r.y - k);
+      const w = Math.min(srcW, r.x + r.w + k) - x;
+      const h = Math.min(srcH, r.y + r.h + k) - y;
+      if (w <= 0 || h <= 0) continue;
+      wctx.drawImage(source, x, y, w, h, x * scale, y * scale, w * scale, h * scale);
+    }
+  } else {
+    wctx.drawImage(source, 0, 0, workW, workH);
+  }
+
+  // 方块掩码必须与送去的图**同尺寸**（后端校验 shape），所以按工作分辨率画。
+  let maskPng: string | undefined;
+  if (boxMask && boxRects) {
+    const mcanvas = document.createElement('canvas');
+    mcanvas.width = workW;
+    mcanvas.height = workH;
+    const mctx = mcanvas.getContext('2d');
+    if (!mctx) return null;
+    mctx.fillStyle = '#fff';
+    for (const r of boxRects) {
+      mctx.fillRect(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+    }
+    maskPng = mcanvas.toDataURL('image/png').split(',')[1] || undefined;
+    if (!maskPng) return null;
+  }
 
   // 单次请求：整页缩进 FLUX 画布一次跑完。超时跟着画布档位放大（见 fluxTimeoutMs）；
   // 中断闸门在 eraseTextInCanvasViaBackend 里生效。
+  // 涂白模式下掩码**不膨胀**（flux_dilate=0）：膨胀会把保留圈最里面那 ~8px 划进重画区，
+  // 模型看不见，等于把 keepRing 吃掉；不涂白时照旧用后端默认的 17。
   const res = await eraseTextInCanvasViaBackend(
     work, pythonBackendUrl, 'bubble',
-    { engine: 'flux', noMask: true, allowCpu, canvas: fluxCanvas },
+    maskPng
+      ? { engine: 'flux', maskPng, wholeBox: true, allowCpu, canvas: fluxCanvas,
+          fluxDilate: whiteOutside ? 0 : undefined }
+      : { engine: 'flux', noMask: true, allowCpu, canvas: fluxCanvas,
+          fluxDilate: whiteOutside ? 0 : undefined },
     fluxTimeoutMs(fluxCanvas, allowCpu)
   );
   if (!res.ok) return null;
@@ -739,8 +887,14 @@ export const erasePageCanvas = async (
   const octx = out.getContext('2d');
   if (!octx) return null;
   octx.drawImage(work, 0, 0, srcW, srcH);
-  // 键只跟「这一页的像素从哪来」有关（见 pageEraseKey）。
-  return { canvas: out, key: pageEraseKey(imageId, appliedAsOriginal, previewUrl, fluxCanvas) };
+  // 键只跟「这一页的像素从哪来」有关（见 pageEraseKey）；掩码 / 涂白盖住的范围单列
+  // 在 covered 里，逐格判「有没有盖住」（见 pageMaskCovers）。
+  return {
+    canvas: out,
+    key: pageEraseKey(imageId, appliedAsOriginal, previewUrl, fluxCanvas, boxMask, engine, whiteOutside, whiteOutside ? keepRing : 0),
+    covered: (boxMask || whiteOutside) ? boxRects : undefined,
+    pageRegionIds: boxRegionIds ? new Set(boxRegionIds) : undefined,
+  };
 };
 
 /** Effective text to typeset for a region. Frozen regions (translation held
@@ -1068,8 +1222,9 @@ export const compositeRegionPatch = async (
   opts?: {
     onEraseState?: (state: 'start' | 'done' | 'failed') => void;
     /** 「整页擦除」（AppConfig.eraseWholePage）：拿这一页的干净整页（没有就跑一次）。
-     *  返回 null = 整页没擦成，这一格按「没擦成」处理。 */
-    ensurePageBase?: () => Promise<{ key: string; canvas: HTMLCanvasElement } | null>;
+     *  返回 null = 整页没擦成，这一格按「没擦成」处理；`uncovered` = 方块掩码没盖住
+     *  这一格当前的擦除矩形（见 PageBaseResult），退回逐框擦。 */
+    ensurePageBase?: () => Promise<PageBaseResult | null>;
     /** FLUX 画布边长（AppConfig.fluxCanvas）。省略 = 512。**照进擦除缓存键** ——
      *  换档必须重新擦一遍，否则会拿低档的结果冒充高档的。 */
     fluxCanvas?: number;
@@ -1124,12 +1279,13 @@ export const compositeRegionPatch = async (
       // 「整页擦除」：整页结果已在内存里就根本不用查持久层 / 发逐框请求。ensurePageBase
       // 只在「本来要发请求」这一处调用，所以换字体 / 会话恢复这类副作用重合成不会在
       // 冷页上突然跑一遍 FLUX。
+      const hasPageBase = !!opts?.ensurePageBase;
       const page = !restored && opts?.ensurePageBase ? await opts.ensurePageBase() : null;
       if (restored) {
         if (entry) releaseObjectURL(entry.url);
         entry = restored;
         erasedCache.set(region.id, entry);
-      } else if (page) {
+      } else if (page?.kind === 'page') {
         // 这一格直接从整页结果裁 —— **不发逐框请求、不写 per-region 缓存、不落盘**
         // （整页结果自己就是缓存，落盘只会挤掉 400 条配额）。伪 entry 落进下面现成的
         // 贴回数学：dx/dy = 框在整页里的偏移，贴回仍只取框 bbox，框外保持原图。
@@ -1142,7 +1298,7 @@ export const compositeRegionPatch = async (
           w: page.canvas.width,
           h: page.canvas.height,
         };
-      } else if (opts?.ensurePageBase) {
+      } else if (hasPageBase && !page) {
         // 整页擦除没成（失败 / 超时 / 被中断）：按「这一格没擦成」处理，调用方回退。
         // 刻意**不**回落到逐框擦除 —— 用户选的就是整页。
         if (entry) {
@@ -1151,6 +1307,8 @@ export const compositeRegionPatch = async (
         }
         return { url: '', marginXPct: 0, marginYPct: 0, eraseFailed: true };
       } else {
+        // 逐框擦：没开整页，或整页的方块掩码没盖住这一格（框被拖动 / 新增 / 解冻，
+        // 见 PageBaseResult.uncovered）—— 那块没被重画过，裁整页只会拿到原文。
         // 几何 / kind / 参数 / 算法全在 eraseRegionRoi 里，和「翻译前预擦除整页」
         // 共用同一份实现 —— 擦除判定成立的前提就是两处擦出来的像素一致。
         opts?.onEraseState?.('start');

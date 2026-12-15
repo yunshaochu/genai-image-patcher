@@ -15,10 +15,14 @@ import {
   buildErasedPageCanvas,
   erasePageCanvas,
   pageEraseKey,
+  pageMaskCovers,
+  assessHybridRoute,
+  resolveEraseRect,
   regionToPx,
   maskBitmap,
   ErasedCacheEntry,
   EraseCachePersist,
+  PageEraseResult,
   PxRect,
 } from '../services/mangaEditor';
 import { editorFontStack, ensureEditorFontLoaded, fontIdFromStack } from '../services/fontService';
@@ -28,6 +32,7 @@ import {
   abortEraseRequests,
   resumeEraseRequests,
   isEraseStopped,
+  EraseAssessment,
 } from '../services/textErase';
 import {
   loadEraseRecord,
@@ -594,11 +599,11 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   // FLUX 擦一遍（不传掩码），结果按页缓存；每一格的擦除底图从整页结果里裁，框外
   // 保留原图。一页只跑一次，之后任何框要擦都直接命中缓存。
   /** imageId → 这一页的干净整页（+ 键）。只在内存，不落盘。 */
-  const pageErasedRef = useRef<Map<string, { key: string; canvas: HTMLCanvasElement }>>(new Map());
+  const pageErasedRef = useRef<Map<string, PageEraseResult>>(new Map());
   /** imageId → 正在跑的整页擦除（单飞：同页并发只跑一次）。 */
   const pageRunRef = useRef<Map<string, {
     key: string;
-    promise: Promise<{ key: string; canvas: HTMLCanvasElement } | null>;
+    promise: Promise<PageEraseResult | null>;
   }>>(new Map());
   /** 整页跑成功后「标记全页可擦框 + fan-out」—— 定义在 scheduleRecomposite 之后，
    *  这里先放 ref 供 recompositeRegionInner 回调。 */
@@ -609,6 +614,13 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   const pageFanoutRef = useRef<Set<string>>(new Set());
   /** 整页结果的「代」：作废一次 +1 —— 在途的那一趟回来时对不上就不再写缓存。 */
   const pageEpochRef = useRef<Map<string, number>>(new Map());
+  /**
+   * imageId → 「这一页在那个键下没有 FLUX 的活可干」（混合：所有可擦框都判成平底）。
+   * 没有它，每个框的合成都会重新探测一遍全页 —— N 个框就是 N×N 次 dry-run。
+   * 只记「判据结论」，不记失败（失败要允许下次重试）；显式动作（重新擦除 / 擦除本页）
+   * 会清掉它，框变了也能重新探测。
+   */
+  const pageSkipRef = useRef<Map<string, string>>(new Map());
 
   /**
    * 丢掉这一页的整页擦除缓存（在途的那一趟也作废），并允许它重新 fan-out。
@@ -618,30 +630,66 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
   const invalidatePageErased = useCallback((imageId: string) => {
     pageErasedRef.current.delete(imageId);
     pageRunRef.current.delete(imageId);
+    pageSkipRef.current.delete(imageId);
     pageEpochRef.current.set(imageId, (pageEpochRef.current.get(imageId) ?? 0) + 1);
     pageFanoutRef.current.forEach(k => {
       if (k.startsWith(`${imageId}|`)) pageFanoutRef.current.delete(k);
     });
   }, []);
 
+  /** 整页擦除开着吗：FLUX 与混合都算（混合只有「归 FLUX 的那些框」走整页）。 */
   const pageModeActive = useCallback(
-    () => configRef.current.eraseEngine === 'flux' && !!configRef.current.eraseWholePage,
+    () => configRef.current.eraseEngine !== 'local' && !!configRef.current.eraseWholePage,
+    []
+  );
+
+  /**
+   * 整页掩码用不用方块（AppConfig.eraseWholePageBoxes，进阶选项，默认关）。
+   *
+   * 实测「框外涂白」开着的时侯这个开关对最终画面没有可见影响（贴回只取框 bbox，框外
+   * 根本不贴回），所以它从"混合引擎强制开"降级成普通的默认关开关：混合的路由靠
+   * pageRegionIds 名单守住（平底框不裁整页结果），不再依赖掩码把平底框挡在外面。
+   */
+  const pageBoxMask = useCallback(
+    () => !!configRef.current.eraseWholePageBoxes,
     []
   );
 
   /**
    * 拿这一页的干净整页（没有就跑一次）。返回 null = 整页没擦成（失败 / 超时 / 被
-   * 「中断擦除」闸门拦下），调用方按「这一格没擦成」处理。
+   * 「中断擦除」闸门拦下 / 混合下一页复杂框都没有），调用方按「这一格没擦成」处理
+   * （混合会退回逐框，见 recompositeRegionInner 的 ensurePageBase）。
+   *
+   * 方块掩码开着时，掩码 = 参与本次整页的框当前的擦除矩形（resolveEraseRect）整块
+   * 涂白，结果里带上 covered —— 之后哪一格的矩形不在 covered 里（框被拖动 / 新增 /
+   * 解冻）就不许裁这份整页（见 pageMaskCovers）。框变了**不换缓存键**：换键等于每次
+   * 拖框都重跑整页（5~30s），而逐格判盖住只让那一个框重擦。
+   *
+   * 混合引擎：先对每个可擦框跑一次 dry-run 判据（assessHybridRoute，与逐框擦除同一
+   * 份），只有 complex 的框进掩码 / 进 pageRegionIds；平底框一个都不碰，各自逐框走
+   * 本地擦除。一个复杂框都没有时连整页请求都不发。
+   *
+   * 「框外涂白」（eraseWholePageWhiteOutside）开着时，送去的图在这些矩形之外整片涂白，
+   * 模型看不到框外画面，也就没有背景可抄（白底对话框不会被它填成背景）；代价是自由
+   * 文字 / 网点背景没有参考，模型只会涂白。
    */
   const ensurePageErased = useCallback(async (
     imageId: string
-  ): Promise<{ key: string; canvas: HTMLCanvasElement } | null> => {
+  ): Promise<PageEraseResult | null> => {
     const img = getImage(imageId);
     const url = configRef.current.pythonBackendUrl;
     if (!img || !url) return null;
-    const wantKey = pageEraseKey(imageId, img.appliedAsOriginal, img.previewUrl, configRef.current.fluxCanvas ?? 512);
+    const engine = configRef.current.eraseEngine;
+    const hybrid = engine === 'hybrid';
+    const boxMask = pageBoxMask();
+    const whiteOutside = !!configRef.current.eraseWholePageWhiteOutside;
+    // 框外保留多少 px 原图（只在涂白下有意义；夹到 0~64，非法值按 0）。
+    const keepRing = Math.min(64, Math.max(0, Math.round(configRef.current.eraseWholePageKeepRing ?? 0)));
+    const wantKey = pageEraseKey(imageId, img.appliedAsOriginal, img.previewUrl, configRef.current.fluxCanvas ?? 512, boxMask, engine, whiteOutside, whiteOutside ? keepRing : 0);
     const cached = pageErasedRef.current.get(imageId);
     if (cached && cached.key === wantKey) return cached;
+    // 混合：这一页已经判过「没有复杂框」→ 不用再探测一遍（见 pageSkipRef）。
+    if (hybrid && pageSkipRef.current.get(imageId) === wantKey) return null;
     const inflight = pageRunRef.current.get(imageId);
     if (inflight && inflight.key === wantKey) return inflight.promise;
 
@@ -652,6 +700,32 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       eligible.forEach(r => markErasing(r.id));
       try {
         const imageEl = await loadImage(img.previewUrl);
+        const imgW = imageEl.naturalWidth;
+        const imgH = imageEl.naturalHeight;
+        const bubbles = getContextBubbles(img);
+        // 混合：只有判成 complex 的框归 FLUX（判不出来按平底处理，与逐框路径一致）。
+        let targets = eligible;
+        if (hybrid) {
+          const verdicts: (EraseAssessment | null)[] = [];
+          // 分批并发（每批 6 个）：一页几十个框时别把后端一次打满；顺序与 eligible 一致。
+          // 单个框探测抛错只当「判不出来」，绝不拖垮整页。
+          for (let i = 0; i < eligible.length; i += 6) {
+            const batch = eligible.slice(i, i + 6);
+            verdicts.push(...await Promise.all(batch.map(r =>
+              assessHybridRoute(imageEl, r, {
+                imgW, imgH, contextBubbles: bubbles, pythonBackendUrl: url,
+                useTextMask: !!configRef.current.detectionTextMask,
+              }).catch(() => null))));
+          }
+          targets = eligible.filter((_, i) => verdicts[i]?.verdict === 'complex');
+          // 一页全是平底框：没有 FLUX 的活可干，别白跑整页；记一笔免得每个框都重探。
+          if (targets.length === 0) {
+            if ((pageEpochRef.current.get(imageId) ?? 0) === epochAtStart) {
+              pageSkipRef.current.set(imageId, wantKey);
+            }
+            return null;
+          }
+        }
         const res = await erasePageCanvas(imageEl, {
           imageId,
           appliedAsOriginal: img.appliedAsOriginal,
@@ -659,6 +733,14 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
           pythonBackendUrl: url,
           allowCpu: configRef.current.fluxAllowCpu,
           fluxCanvas: configRef.current.fluxCanvas ?? 512,
+          boxRects: (boxMask || whiteOutside)
+            ? targets.map(r => resolveEraseRect(r, bubbles, imgW, imgH))
+            : undefined,
+          boxMask,
+          whiteOutside,
+          keepRing: whiteOutside ? keepRing : 0,
+          boxRegionIds: hybrid ? targets.map(r => r.id) : undefined,
+          engine,
         });
         // 期间这一页被作废过（重新擦除 / 撤回擦除后再点擦除）：这份结果一律不写
         // 缓存，下一次擦除会重跑整页（调用方照常拿它合成这一格）。
@@ -678,7 +760,7 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       const cur = pageRunRef.current.get(imageId);
       if (cur?.promise === run) pageRunRef.current.delete(imageId);
     }
-  }, [getImage, markErasing, clearErasing]);
+  }, [getImage, markErasing, clearErasing, pageBoxMask]);
 
   /**
    * 有效重绘场景：本框覆盖 ?? 全局默认场景。
@@ -824,17 +906,35 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
           ensurePageBase: (opts?.pageBase ?? pageModeActive()) && !region.aiBubbleBase
             ? async () => {
               const page = await ensurePageErased(imageId);
+              // 整页没跑成（失败 / 超时 / 被中断 / 混合下一页复杂框都没有）：纯 FLUX 按
+              // 「这一格没擦成」处理（用户选的就是整页）；混合退回逐框 —— 混合本来就承诺
+              // FLUX 失败回落本地，整页没跑成不该让这一页一格都擦不掉。
+              if (!page) {
+                return configRef.current.eraseEngine === 'hybrid'
+                  ? { kind: 'uncovered' as const }
+                  : null;
+              }
+              const iw = imageEl instanceof HTMLImageElement ? imageEl.naturalWidth : imageEl.width;
+              const ih = imageEl instanceof HTMLImageElement ? imageEl.naturalHeight : imageEl.height;
+              // 混合：这一格不在本次整页的名单里（平底框 / 判据变了）→ 逐框擦。否则一个
+              // 平底框的矩形恰好落在邻居复杂框的掩码里，就会拿到 FLUX 的软结果，路由被绕过。
+              if (page.pageRegionIds && !page.pageRegionIds.has(region.id)) {
+                return { kind: 'uncovered' as const };
+              }
+              // 方块掩码没盖住这一格**当前**的擦除矩形（框被拖动 / 新增 / 解冻）→ 那块
+              // 根本没被重画过，裁整页只会拿到原文（原文 + 译文叠字），退回逐框擦这一格。
+              if (page.covered && !pageMaskCovers(page.covered, region, getContextBubbles(img), iw, ih)) {
+                return { kind: 'uncovered' as const };
+              }
               // 只有「这一页第一次用上整页结果」才 fan-out（见 pageFanoutRef）：
               // 之后改字 / 换字号 / 拖框触发的重合成只是从缓存裁，不能再把全页
               // 的框重排一遍。
-              if (page) {
-                const fanoutKey = `${imageId}|${page.key}`;
-                if (!pageFanoutRef.current.has(fanoutKey)) {
-                  pageUsed = true;
-                  pageFanoutKey = fanoutKey;
-                }
+              const fanoutKey = `${imageId}|${page.key}`;
+              if (!pageFanoutRef.current.has(fanoutKey)) {
+                pageUsed = true;
+                pageFanoutKey = fanoutKey;
               }
-              return page;
+              return { kind: 'page' as const, key: page.key, canvas: page.canvas };
             }
             : undefined,
         }
@@ -2419,8 +2519,9 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
    * 框不碰，见 isPendingEraseRegion）。右侧面板在「还有框没擦」时显示的就是它。
    *
    * 整页模式开着时第一格就会跑整页，跑通后 fan-out 把本页其余可擦的框一起标记 +
-   * 排队（见 applyPageErase）；整页没跑通就到此为止 —— 再逐框试只会把整页重跑 N 遍。
-   * 非整页模式逐框擦，单框失败不影响后面的框。
+   * 排队（见 applyPageErase）；纯 FLUX 下整页没跑通就到此为止 —— 再逐框试只会把整页
+   * 重跑 N 遍。混合下不这么早收手：整页没跑成 / 这一格是平底框都退回逐框，单格失败
+   * 也不影响后面的框。非整页模式逐框擦，单框失败同样不影响后面的框。
    */
   const erasePageInImage = useCallback(async (imageId: string) => {
     const img = getImage(imageId);
@@ -2431,6 +2532,24 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     // 用户显式动作：放行中断闸门。
     resumeErase();
     const pageMode = pageModeActive();
+    // 用了框矩形（方块掩码 / 框外涂白，混合恒开）：缓存的整页只在「当时的框」那块有
+    // 信息。这次要擦的框里有它没盖住的（框被拖动 / 新增 / 解冻）→ 必须重跑整页，否则
+    // 那些框只会各自逐框擦，「擦除本页」就名不副实了。全部盖住时照旧复用缓存，不白跑
+    // 一趟。混合只看本次整页名单里的框 —— 名单外的（平底框）本来就该逐框走本地。
+    if (pageMode) {
+      // 混合：显式点击 = 允许重新探测（之前可能记着「这页没有复杂框」，之后框变了）。
+      if (configRef.current.eraseEngine === 'hybrid') pageSkipRef.current.delete(imageId);
+      const cached = pageErasedRef.current.get(imageId);
+      const covered = cached?.covered;
+      if (cached && covered) {
+        const imageEl = await loadImage(img.previewUrl);
+        const bubbles = getContextBubbles(img);
+        const stale = targets.some(r =>
+          (!cached.pageRegionIds || cached.pageRegionIds.has(r.id))
+          && !pageMaskCovers(covered, r, bubbles, imageEl.naturalWidth, imageEl.naturalHeight));
+        if (stale) invalidatePageErased(imageId);
+      }
+    }
     const markAndComposite = async (r: Region): Promise<boolean> => {
       const next = mergeEditorUpdates(r, { editorErased: true });
       recordEraseSnapshot(imageId, r, next);
@@ -2448,10 +2567,11 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
       const cur = getImage(imageId)?.regions.find(x => x.id === r.id) ?? r;
       if (cur.editorErased) continue;
       const ok = await markAndComposite(cur);
-      // 整页模式下一格没擦成 = 整页没跑通，别再逐框重试。
-      if (!ok && pageMode) break;
+      // 整页模式下一格没擦成 = 整页没跑通，别再逐框重试。混合例外：它本来就允许逐框
+      // 回落（FLUX 不行落本地），继续试下一格才不会因为一页复杂框而整页停摆。
+      if (!ok && pageMode && configRef.current.eraseEngine !== 'hybrid') break;
     }
-  }, [getImage, updateImage, recompositeRegion, resumeErase, recordEraseSnapshot, pageModeActive]);
+  }, [getImage, updateImage, recompositeRegion, resumeErase, recordEraseSnapshot, pageModeActive, pageBoxMask, invalidatePageErased]);
 
   /** 擦除本页 on the current image. */
   const erasePageImage = useCallback(async (imageId: string) => {
