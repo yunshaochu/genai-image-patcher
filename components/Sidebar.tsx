@@ -4,6 +4,7 @@ import { AppConfig, UploadedImage } from '../types';
 import { t } from '../services/translations';
 import { Section } from './sidebar/Section';
 import { MangaToolsPanel } from './sidebar/MangaToolsPanel';
+import { UpscalePanel } from './sidebar/UpscalePanel';
 import { HelpTip } from './sidebar/HelpTip';
 
 interface SidebarProps {
@@ -43,7 +44,19 @@ interface SidebarProps {
    *  at is still here (gallery header). */
   clearHighlight: boolean;
   setClearHighlight: React.Dispatch<React.SetStateAction<boolean>>;
+  /** 无损放大：把 2× 结果应用为原图（尺寸一起改，可撤销）。 */
+  onApplyUpscale?: (imageId: string, url: string, size: { width: number; height: number }) => void;
+  /** 无损放大的失败提示（走 App 的红色 toast）。 */
+  onUpscaleError?: (msg: string) => void;
 }
+
+/** 稳定引用：别让可选 props 的缺省值每渲染都换一个身份（Sidebar 是 memo 的）。 */
+const NOOP_APPLY = (
+  _imageId: string,
+  _url: string,
+  _size: { width: number; height: number },
+): void => {};
+const NOOP_ERROR = (_msg: string): void => {};
 
 const SECTION_STORAGE_KEY = 'genai_patcher_sidebar_sections_v1';
 
@@ -221,6 +234,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   uploadProgress,
   clearHighlight,
   setClearHighlight,
+  onApplyUpscale,
+  onUpscaleError,
 }) => {
   const [detectScope, setDetectScope] = useState<'current' | 'all'>('current');
   const [clearConfirmation, setClearConfirmation] = useState(false);
@@ -650,6 +665,14 @@ const Sidebar: React.FC<SidebarProps> = ({
                    />
             </Section>
         )}
+
+        {/* 无损放大：独立块，不套 Section（折叠会卸载 children，结果 URL 和 worker 都会没）。 */}
+        <UpscalePanel
+          config={config}
+          image={currentImage}
+          onApply={onApplyUpscale ?? NOOP_APPLY}
+          onError={onUpscaleError ?? NOOP_ERROR}
+        />
 
       </div>
 

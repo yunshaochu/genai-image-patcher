@@ -1354,6 +1354,16 @@ export default function App() {
   /** 编辑器里的一次性手势提示 → 直接翻到「快捷键」一页（它就是为这个入口写的）。 */
   const editorOnOpenHelp = useCallback(() => { setHelpTopic('shortcuts'); setShowHelp(true); }, []);
   const sidebarOnOpenPayloadInspector = useCallback(() => setShowPayloadInspector(true), []);
+  /** 无损放大（侧栏）：把 2× 结果应用为原图 —— 尺寸一起改，可撤销。 */
+  const sidebarOnApplyUpscale = useCallback((
+    imageId: string,
+    url: string,
+    size: { width: number; height: number },
+  ) => {
+    handleApplyResultAsOriginal(imageId, url, size);
+  }, [handleApplyResultAsOriginal]);
+  /** 无损放大的失败提示：统一走下面那个红色 toast。 */
+  const sidebarOnUpscaleError = useCallback((msg: string) => setErrorMsg(msg), [setErrorMsg]);
 
   // Temporary (companion to the editorPerf pipeline timing): attributes the
   // per-keystroke re-render cost to a subtree. Logs only >10 ms renders.
@@ -1397,6 +1407,8 @@ export default function App() {
         uploadProgress={uploadProgress}
         clearHighlight={clearHighlight}
         setClearHighlight={setClearHighlight}
+        onApplyUpscale={sidebarOnApplyUpscale}
+        onUpscaleError={sidebarOnUpscaleError}
       />
       </Profiler>
       

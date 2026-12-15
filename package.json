@@ -10,6 +10,8 @@
   },
   "dependencies": {
     "@google/genai": "^1.38.0",
+    "@tensorflow/tfjs": "^4.22.0",
+    "@tensorflow/tfjs-backend-webgpu": "^4.22.0",
     "jszip": "3.10.1",
     "react": "^19.2.3",
     "react-dom": "^19.2.3"

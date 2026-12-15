@@ -474,14 +474,26 @@ export function useImageManager(performanceMode: PerformanceMode, enableSessionP
 
   // --- HISTORY ACTIONS ---
 
-  const handleApplyResultAsOriginal = useCallback((imageId: string, stitchedUrl: string) => {
+  /**
+   * 「应用为原图」：把给定的那张图变成画布底图（可撤销 —— 旧状态进 history）。
+   *
+   * `nextSize` 只在**底图尺寸真的变了**时传（目前只有「无损放大」：结果比原图大 2×）：
+   * 不传就沿用原图尺寸，行为与以前完全一致。撤销 / 重做本来就会从 history 条目恢复
+   * originalWidth / originalHeight（见 handleUndoImage / handleRedoImage），所以尺寸
+   * 也跟着可撤销。
+   */
+  const handleApplyResultAsOriginal = useCallback((
+    imageId: string,
+    stitchedUrl: string,
+    nextSize?: { width: number; height: number },
+  ) => {
     updateImage(imageId, (img) => {
       const newState: ImageHistoryState = {
         previewUrl: stitchedUrl,
         regions: [],
         finalResultUrl: undefined,
-        width: img.originalWidth,
-        height: img.originalHeight,
+        width: nextSize?.width ?? img.originalWidth,
+        height: nextSize?.height ?? img.originalHeight,
         fullAiResultUrl: undefined,
         appliedAsOriginal: true,
       };
@@ -511,6 +523,9 @@ export function useImageManager(performanceMode: PerformanceMode, enableSessionP
         finalResultUrl: undefined,
         fullAiResultUrl: undefined,
         appliedAsOriginal: true,
+        // 底图尺寸跟着变（只在传了 nextSize 时才与原来不同）。
+        originalWidth: newState.width,
+        originalHeight: newState.height,
         // 画面整个换掉了（选区也清空）：旧的自动检测记忆描述的是上一张图，留着会
         // 让这页在整批检测里被永久跳过。清空 = 下次整批检测会重新看这张新图。
         detectionStatus: undefined,

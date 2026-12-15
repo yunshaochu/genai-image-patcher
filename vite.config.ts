@@ -226,6 +226,11 @@ export default defineConfig(({ mode }) => {
         host: '0.0.0.0',
       },
       plugins: [react(), tailwindcss(), remoteImageProxy()],
+      // 无损放大的 worker 用 `new Worker(new URL(...), { type: 'module' })` 构造，
+      // 构建产物必须是 ES 模块格式（默认会按 IIFE 打，worker 里会解析失败）。
+      worker: {
+        format: 'es',
+      },
       define: {
         'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
         'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
