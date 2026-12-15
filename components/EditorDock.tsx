@@ -9,6 +9,7 @@ import {
   isTranslationHandled,
   isRegionAboveThreshold,
   effectiveDetectionThreshold,
+  shouldSkipBubbleDetection,
 } from '../types';
 import { t } from '../services/translations';
 import { loadImage } from '../services/imageUtils';
@@ -93,6 +94,9 @@ interface EditorDockProps {
    *  several pages 并发执行 handles at once. */
   translatingImageIds?: Set<string>;
   onStopTranslate: () => void;
+  /** 气泡检测正在进行（侧栏的手动检测、或「翻译前自动补检测」的前置步骤）——
+   *  翻译按钮此时按「检测中」禁用，免得在旧框上抢跑。 */
+  detecting?: boolean;
   onUnfreeze: (regionId: string) => void;
   onFreeze: (regionId: string) => void;
   /** 冻结框批量处理：整格铺色（实测底色 / 白 / 黑）后把译文排上去，可重复执行换色。 */
@@ -579,7 +583,7 @@ const EditorDock: React.FC<EditorDockProps> = ({
   onSelectAll,
   onConfigChange, onUpdateRegion,
   onTranslate, onTranslateAll,
-  translating, translatingImageIds, onStopTranslate,
+  translating, translatingImageIds, onStopTranslate, detecting = false,
   onUnfreeze, onFreeze, onFillFrozen, onFillFrozenAll, onUnfillFrozen, onUnfillFrozenAll,
   onReerase, onErasePage, onReeraseAll,
   onDownload, onApplyAsOriginal, onReorderRegion,
@@ -1113,6 +1117,11 @@ const EditorDock: React.FC<EditorDockProps> = ({
     // Editable but untranslatable → everything is already translated/frozen.
     const editableCount = image.regions.filter(r => !r.contextOnly && !isAiOwned(r)).length;
     const allTranslated = editableCount > 0 && translateTargetCount === 0;
+    // 「翻译前自动补检测」打开时，一页 0 目标但还没检测过气泡 → 按钮照常可点：
+    // 点了会先补检测再翻译（见 App → translateWithAutoDetect）。判定与自动检测
+    // 气泡的整批跳过策略同源。
+    const autoDetectPending = !!config.translateAutoDetectBubbles && !!config.enableBubbleDetection &&
+      !shouldSkipBubbleDetection(image, !!config.detectionSkipManualOnlyPages);
     // 冻结框批量处理 group scope: the current image, or every loaded image when
     // 作用范围 is 「所有图片」. Counts cover the SAME set the button will rewrite,
     // so the (n) badge never lies.
@@ -1222,7 +1231,8 @@ const EditorDock: React.FC<EditorDockProps> = ({
               ) : (
                 <button
                   onClick={runTranslate}
-                  disabled={busy || (imageScope === 'current' && translateTargetCount === 0)}
+                  disabled={busy || detecting ||
+                    (imageScope === 'current' && translateTargetCount === 0 && !autoDetectPending)}
                   className="w-full px-2 py-1.5 text-[10px] font-bold bg-skin-primary text-white rounded hover:brightness-110 active:scale-95 disabled:opacity-50 transition-all"
                   title={
                     imageScope === 'all'
@@ -1230,7 +1240,12 @@ const EditorDock: React.FC<EditorDockProps> = ({
                       : allTranslated ? t(lang, 'editorTranslateDoneTip') : t(lang, 'editorTranslateTip')
                   }
                 >
-                  {t(lang, 'editorTranslateAll')}
+                  {detecting ? (
+                    <>
+                      <svg className="animate-spin w-3 h-3" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
+                      {t(lang, 'detecting')}
+                    </>
+                  ) : t(lang, 'editorTranslateAll')}
                 </button>
               )}
 

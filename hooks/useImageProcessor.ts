@@ -1582,18 +1582,27 @@ export function useImageProcessor(
         }
     };
 
-    const handleAutoDetect = async (scope: 'current' | 'all') => {
+    const handleAutoDetect = async (
+        scope: 'current' | 'all',
+        opts?: { onlyUndetected?: boolean }
+    ) => {
         // Synchronous re-entry guard. `isDetecting` state alone can't prevent a
         // second invocation: the state commit is async, so a rapid second click
         // (or a delayed render) re-enters and re-detects every image.
-        if (isDetectingRef.current) return;
+        if (isDetectingRef.current) return [];
         isDetectingRef.current = true;
         setIsDetecting(true);
         setErrorMsg(null);
         const controller = new AbortController();
         abortControllerRef.current = controller;
+        /** 真正发过检测请求的页面 id —— 调用方（翻译前的自动补检测）要等这些页的
+         *  结果落进 store 才能接着翻译。 */
+        const attemptedIds = new Set<string>();
         try {
             const lang = configRef.current.language;
+            // 「翻译前自动补检测」入口：跳过策略对「当前图片」也生效（按钮入口才永远
+            // 照跑 —— 那是用户点名的单页命令）。
+            const onlyUndetected = !!opts?.onlyUndetected;
 
             // 作用范围内的页面：'current' = 当前选中页（按 id 现取，跑的过程中换页
             // 也不会中途改目标），'all' = 图库里所有没被用户跳过的页。
@@ -1610,7 +1619,7 @@ export function useImageProcessor(
             // 而已，而且它是删框之后把框找回来的补救入口 —— 永远照跑，不跳过。
             const pickTargets = (): UploadedImage[] => {
                 const inScope = pickInScope();
-                if (scope === 'current') return inScope;
+                if (scope === 'current' && !onlyUndetected) return inScope;
                 return inScope.filter(img => !shouldSkipBubbleDetection(
                     img,
                     !!configRef.current.detectionSkipManualOnlyPages
@@ -1619,7 +1628,7 @@ export function useImageProcessor(
 
             const inScope = pickInScope();
             if (inScope.length === 0) {
-               return;
+               return [];
             }
             const skipped = inScope.length - pickTargets().length;
 
@@ -1631,6 +1640,7 @@ export function useImageProcessor(
 
             const detectTask = async (img: UploadedImage) => {
                if (controller.signal.aborted) return;
+               attemptedIds.add(img.id);
                try {
                    const newRegions = await detectBubbles(img.previewUrl, config);
                    failedIds.delete(img.id);
@@ -1686,11 +1696,13 @@ export function useImageProcessor(
                 targets = retryTargets;
             }
 
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) return [...attemptedIds];
             // 失败优先于「跳过」提示：一次只弹一条（errorMsg 是单个字符串）。
             if (failedIds.size > 0) {
                 setErrorMsg(t(lang, 'detectFailedPages', { count: failedIds.size }));
-            } else if (skipped > 0) {
+            } else if (skipped > 0 && !onlyUndetected) {
+                // 自动补检测入口不弹「已跳过 N 张」—— 那是按钮入口的反馈，翻译前的
+                // 静默补跑不该抢走后面的翻译报错。
                 setErrorMsg(t(lang, 'detectSkipped', { count: skipped }));
             }
         } catch (e: any) {
@@ -1700,6 +1712,7 @@ export function useImageProcessor(
             setIsDetecting(false);
             abortControllerRef.current = null;
         }
+        return [...attemptedIds];
     };
 
     return {

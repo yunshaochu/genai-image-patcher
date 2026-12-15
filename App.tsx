@@ -853,6 +853,55 @@ export default function App() {
       if (config.glossaryAutoAiSelect) await handleGlossaryAiSelect();
   }, [translateAllImages, config.glossaryAutoAiSelect, handleGlossaryAiSelect]);
 
+  /** 最近一次提交的图库 —— 异步流程里 `images` 闭包是旧的，只能靠它判断 store
+   *  是否已经渲染出检测结果。 */
+  const imagesLatestRef = useRef(images);
+  imagesLatestRef.current = images;
+
+  /**
+   * 等检测结果真正落进 store。翻译引擎读的是提交后的图库（useMangaEditor 的
+   * imagesRef 落后一次 React 提交），所以检测写完框之后不能立刻翻译 —— 否则
+   * 「先检测再翻译」会读到空框直接空跑。这里比对检测前后的标记 / 框数，直到这些
+   * 页都变了为止（带上限兜底：检测被中断 / 页面被删掉时不会死等）。
+   */
+  const waitForDetectionCommit = useCallback(async (ids: string[], before: Map<string, string>) => {
+      if (ids.length === 0) return;
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+          const settled = ids.every(id => {
+              const img = imagesLatestRef.current.find(i => i.id === id);
+              return !img || `${img.detectionStatus}|${img.regions.length}` !== before.get(id);
+          });
+          if (settled) return;
+          await new Promise(resolve => setTimeout(resolve, 16));
+      }
+  }, []);
+
+  /** 页级翻译（编辑器）：开关 translateAutoDetectBubbles 打开时，先给作用范围内
+   *  还没检测过气泡的页面补一次检测，再翻译；关闭时与原来完全一致。 */
+  const autoTranslatePipelineRef = useRef(false);
+  const translateWithAutoDetect = useCallback(async (scope: 'current' | 'all') => {
+      if (autoTranslatePipelineRef.current) return;
+      autoTranslatePipelineRef.current = true;
+      try {
+          if (config.translateAutoDetectBubbles && config.enableBubbleDetection) {
+              const before = new Map(
+                  imagesLatestRef.current.map(img => [img.id, `${img.detectionStatus}|${img.regions.length}`] as const)
+              );
+              const attempted = await handleAutoDetect(scope, { onlyUndetected: true });
+              await waitForDetectionCommit(attempted, before);
+          }
+          if (scope === 'all') {
+              await handleTranslateAllWithGlossary();
+          } else if (selectedImage) {
+              await translateSingleImage(selectedImage.id);
+          }
+      } finally {
+          autoTranslatePipelineRef.current = false;
+      }
+  }, [config.translateAutoDetectBubbles, config.enableBubbleDetection, handleAutoDetect,
+      waitForDetectionCommit, handleTranslateAllWithGlossary, translateSingleImage, selectedImage]);
+
   /** 清空图库联动清术语表 —— 术语表是作品级的，作品没了术语表也没意义。 */
   const handleClearAllWithGlossary = useCallback(() => {
       handleClearAllImages();
@@ -1677,11 +1726,12 @@ export default function App() {
             erasingRegionIds={erasingIds}
             onConfigChange={updateConfig}
             onUpdateRegion={(regionId, updates, opts) => updateEditorRegion(selectedImage.id, regionId, updates, opts)}
-            onTranslate={() => translateSingleImage(selectedImage.id)}
-            onTranslateAll={handleTranslateAllWithGlossary}
+            onTranslate={() => translateWithAutoDetect('current')}
+            onTranslateAll={() => translateWithAutoDetect('all')}
             translating={editorTranslating}
             translatingImageIds={editorTranslatingImageIds}
             onStopTranslate={stopTranslation}
+            detecting={isDetecting}
             onUnfreeze={(regionId) => unfreezeTranslation(selectedImage.id, regionId)}
             onFreeze={(regionId) => freezeTranslation(selectedImage.id, regionId)}
             onFillFrozen={(mode) => fillFrozenImage(selectedImage.id, mode)}
