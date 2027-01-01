@@ -719,7 +719,8 @@ export interface AppConfig {
   eraseOnlyInsideBubble: boolean;
 
   /** 擦除引擎：'local'（默认）= 后端 flood fill 洞检测 + OpenCV inpaint，5–30ms；
-   *  'flux' = FLUX.2 klein 4B（4 步，实测 5.5s/框、峰值 3.24 GiB 显存）。
+   *  'flux' = FLUX.2 klein 4B（4 步，实测 5.5s/框、峰值 3.24 GiB 显存）；
+   *  'lama' = big-lama（TorchScript，CPU 可跑，无需显卡，模型约 196MB，见 lama_erase.py）。
    *
    *  flux 专治本地擦除擦不干净的三类：网点泡底（本地会把网点当文字整片抹平）、
    *  低对比 / 同亮度彩字（灰度阈值一个像素都抓不到）、free + 渐变背景。
@@ -734,7 +735,7 @@ export interface AppConfig {
    *  'hybrid' = 混合：每一格先跑一次 dry-run 判据（本地擦除预不预测得干净），平底走
    *  本地、复杂背景走 FLUX。FLUX 那一路失败（没有 CUDA / 模型缺失 / 超时）时回落
    *  本地，所以没有独显的机器上混合引擎照样能用。 */
-  eraseEngine: 'local' | 'flux' | 'hybrid';
+  eraseEngine: 'local' | 'flux' | 'hybrid' | 'lama';
 
   /** 没有 CUDA 时是否仍用 CPU 跑 FLUX（默认 false = 后端直接 503）。
    *

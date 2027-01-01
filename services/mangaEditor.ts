@@ -132,6 +132,11 @@ const regionGeomKey = (region: Region): string =>
  */
 const ERASE_EXPAND_PX = 8;
 
+/** LaMa 的局部修复上下文（px）：在擦除框 / 气泡外扩这么多像素取 ROI，给模型
+ *  足够的周围画面作参考（与 md「每块 bbox 外扩 160px 上下文」一致）。ROI 过小
+ *  会让平滑背景的接缝更明显。 */
+const LAMA_CONTEXT_PX = 160;
+
 /** Backend eraser tuning, matching whiten_regions.py's recommended values. */
 const ERASE_DILATE = 5;
 const ERASE_INPAINT_RADIUS = 7;
@@ -221,7 +226,8 @@ export const resolveEraseRect = (
   region: Region,
   contextBubbles: Region[] | undefined,
   imgW: number,
-  imgH: number
+  imgH: number,
+  expandPx: number = ERASE_EXPAND_PX
 ): PxRect => {
   const self = regionToPx(region, imgW, imgH);
   let { x1, y1, x2, y2 } = self;
@@ -233,10 +239,10 @@ export const resolveEraseRect = (
     y2 = Math.max(y2, best.y2);
   }
 
-  x1 = Math.max(0, Math.floor(x1 - ERASE_EXPAND_PX));
-  y1 = Math.max(0, Math.floor(y1 - ERASE_EXPAND_PX));
-  x2 = Math.min(imgW, Math.ceil(x2 + ERASE_EXPAND_PX));
-  y2 = Math.min(imgH, Math.ceil(y2 + ERASE_EXPAND_PX));
+  x1 = Math.max(0, Math.floor(x1 - expandPx));
+  y1 = Math.max(0, Math.floor(y1 - expandPx));
+  x2 = Math.min(imgW, Math.ceil(x2 + expandPx));
+  y2 = Math.min(imgH, Math.ceil(y2 + expandPx));
   return {
     x: x1,
     y: y1,
@@ -338,13 +344,15 @@ const prepareEraseRoi = async (
     wantInk?: boolean;
     /** 整块擦除（FLUX 那一路恒定如此）：掩码 = 框 bbox 整格。 */
     wholeBox?: boolean;
+    /** ROI 外扩的上下文像素数。省略 = ERASE_EXPAND_PX（LaMa 用 LAMA_CONTEXT_PX）。 */
+    expandPx?: number;
   }
 ): Promise<EraseInput> => {
   const { imgW, imgH, contextBubbles, pythonBackendUrl,
-    useTextMask = false, wantInk = false, wholeBox = false } = options;
+    useTextMask = false, wantInk = false, wholeBox = false, expandPx } = options;
   // Erase on the enlarged ROI (bubble ∪ text box + margin), not on the bare
   // text box — see resolveEraseRect.
-  const roi = resolveEraseRect(region, contextBubbles, imgW, imgH);
+  const roi = resolveEraseRect(region, contextBubbles, imgW, imgH, expandPx);
   const canvas = document.createElement('canvas');
   canvas.width = roi.w;
   canvas.height = roi.h;
@@ -461,7 +469,7 @@ export const eraseRegionRoi = async (
      *  补一份（实测 2.4s/次，与 ROI 大小无关）。只有后台补色用它，普通擦除绝不
      *  能带 —— 否则每次擦除凭空多两秒多。见 server/app.py 的 /erase。 */
     measureOnly?: boolean;
-    /** 擦除引擎：'local'（默认）| 'flux' | 'hybrid'。见 AppConfig.eraseEngine。 */
+    /** 擦除引擎：'local'（默认）| 'flux' | 'hybrid' | 'lama'。见 AppConfig.eraseEngine。 */
     engine?: EraseEngine;
     /** 无 CUDA 时仍用 CPU 跑 FLUX。见 AppConfig.fluxAllowCpu。 */
     allowCpu?: boolean;
@@ -480,7 +488,8 @@ export const eraseRegionRoi = async (
   // 「混合」引擎：先跑一次 dry-run 判据（只看底色泛洪，与掩码无关），复杂背景交给
   // FLUX、平底留给本地。判不出来（后端离线 / 老后端）按平底处理。整页擦除的掩码
   // 规划用的是同一份判据（assessHybridRoute），两边不会各判各的。
-  let effective: 'local' | 'flux' = engine === 'flux' ? 'flux' : 'local';
+  let effective: 'local' | 'flux' | 'lama' =
+    engine === 'flux' ? 'flux' : engine === 'lama' ? 'lama' : 'local';
   if (engine === 'hybrid') {
     const verdict = await assessHybridRoute(source, region, {
       imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask,
@@ -488,11 +497,12 @@ export const eraseRegionRoi = async (
     if (verdict?.verdict === 'complex') effective = 'flux';
   }
   // 整块擦除是 FLUX 那一路的固定行为：不用掩码圈字，框 bbox 整格都算「要擦」。
-  // 本地引擎永远走掩码（整格会糊：TELEA 从框边往里抹）。
+  // 本地 / LaMa 永远走掩码（LaMa 只重画掩码里的文字）。
   const wholeBox = effective === 'flux';
+  const expandPx = effective === 'lama' ? LAMA_CONTEXT_PX : ERASE_EXPAND_PX;
 
   const prepared = await prepareEraseRoi(source, region, {
-    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk, wholeBox,
+    imgW, imgH, contextBubbles, pythonBackendUrl, useTextMask, wantInk, wholeBox, expandPx,
   });
   const outcome = await eraseTextInCanvasAuto(prepared.canvas, pythonBackendUrl, kind, {
     kind,
@@ -1211,8 +1221,8 @@ export const compositeRegionPatch = async (
   /** 「文字掩码精准擦除」开关（AppConfig.detectionTextMask）：关闭时擦除不带掩码
    *  （见 eraseRegionRoi）。**照进擦除缓存键** —— 切换开关必须让已缓存的擦除结果失效。 */
   useTextMask = false,
-  /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux' | 'hybrid'。同样**照进擦除缓存键** ——
-   *  切引擎必须重新擦一遍，否则会拿本地擦除的旧结果冒充 FLUX 的。 */
+  /** 擦除引擎（AppConfig.eraseEngine）：'local' | 'flux' | 'hybrid' | 'lama'。同样**照进擦除缓存键** ——
+   *  切引擎必须重新擦一遍，否则会拿本地擦除的旧结果冒充其它引擎的。 */
   eraseEngine: EraseEngine = 'local',
   /** 无 CUDA 时仍用 CPU 跑 FLUX（AppConfig.fluxAllowCpu）。**不进缓存键** ——
    *  它只决定「没有 CUDA 的机器上放不放行」，同一台机器上设备不会因此改变。 */
@@ -1259,8 +1269,12 @@ export const compositeRegionPatch = async (
   // 绝不可以在 AI 已经抹干净的底图上再跑一次泛洪擦除。
   if (region.editorErased && !region.aiErasedBase) {
     // Erase on the enlarged ROI (bubble ∪ text box + margin), not on the bare
-    // text box — see resolveEraseRect.
-    const roi = resolveEraseRect(region, contextBubbles, imgW, imgH);
+    // text box — see resolveEraseRect. LaMa 用更大的上下文外扩，ROI 必须与
+    // eraseRegionRoi 内算出来的一致，否则缓存条目 dx/w 会错位。
+    const roi = resolveEraseRect(
+      region, contextBubbles, imgW, imgH,
+      eraseEngine === 'lama' ? LAMA_CONTEXT_PX : ERASE_EXPAND_PX
+    );
     // The base token keeps erased-ROI caches from crossing bases: a region
     // erased on the ORIGINAL pixels must not reuse that cache once it is
     // composited onto an AI-redrawn bubble (aiBubbleBase), and vice versa.

@@ -45,3 +45,10 @@ gguf>=0.10.0
 #   scheduler/scheduler_config.json
 #   model_index.json
 #   flux2_inpaint_prompt.safetensors           (dreMaz/flux2-klein-inpaint)
+#
+# ── 擦除：LaMa / big-lama（AppConfig.eraseEngine = 'lama'，CPU 即可）──
+# 只依赖已有 torch / opencv / numpy，无需额外 pip 包。TorchScript 权重约 196 MB，
+# 首次使用自动下载到 server/model/big-lama.pt（或设置 BANANA_LAMA_MODEL 覆盖）：
+#   https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt
+# 需要代理时先设置 HTTPS_PROXY / HTTP_PROXY（如 http://127.0.0.1:7890）；
+# 也可手动下载后放进去跳过下载。下载失败时 /erase?engine=lama 返回 503。

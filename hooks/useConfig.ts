@@ -337,8 +337,8 @@ export function useConfig() {
             migratedConfig.editorAutoTextColor = false;
         }
 
-        // 擦除引擎：存量配置里只认 local / flux，其余一律回落本地
-        if (migratedConfig.eraseEngine !== 'flux' && migratedConfig.eraseEngine !== 'hybrid') {
+        // 擦除引擎：存量配置里只认 local / flux / hybrid / lama，其余一律回落本地
+        if (!['local', 'flux', 'hybrid', 'lama'].includes(migratedConfig.eraseEngine)) {
             migratedConfig.eraseEngine = 'local';
         }
 

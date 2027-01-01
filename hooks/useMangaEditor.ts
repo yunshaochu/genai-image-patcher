@@ -637,9 +637,11 @@ export function useMangaEditor({ images, updateImage, config, setErrorMsg, onPag
     });
   }, []);
 
-  /** 整页擦除开着吗：FLUX 与混合都算（混合只有「归 FLUX 的那些框」走整页）。 */
+  /** 整页擦除开着吗：FLUX 与混合都算（混合只有「归 FLUX 的那些框」走整页）。
+   *  LaMa 不走整页（整页擦除是 FLUX 的专属路径）。 */
   const pageModeActive = useCallback(
-    () => configRef.current.eraseEngine !== 'local' && !!configRef.current.eraseWholePage,
+    () => (configRef.current.eraseEngine === 'flux' || configRef.current.eraseEngine === 'hybrid')
+      && !!configRef.current.eraseWholePage,
     []
   );
 

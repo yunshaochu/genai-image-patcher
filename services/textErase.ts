@@ -74,10 +74,11 @@ interface EraseOptions {
   inkMaskPng?: string;
   /**
    * 擦除引擎：'local'（默认，后端 flood fill + inpaint）| 'flux'（FLUX.2 klein 4B）
-   * | 'hybrid'（混合：平底走本地、复杂背景走 FLUX）。
-   * flux 慢得多（实测 5.5s/框，首次还要加载模型 3–9s），所以超时也放宽。
+   * | 'hybrid'（混合：平底走本地、复杂背景走 FLUX）| 'lama'（big-lama，CPU 可跑，
+   * 无需显卡，比本地慢、比 FLUX 快）。
+   * flux / lama 都比本地慢，所以超时也放宽。
    * 'hybrid' 的路由在 mangaEditor.eraseRegionRoi 里做（先跑 dry-run 判据），到
-   * 这里时已经被解析成 'local' / 'flux' 之一 —— 本文件只认后两者。
+   * 这里时已经被解析成 'local' / 'flux' 之一 —— 本文件只认这三种具体引擎。
    * 见 docs/擦除模型选型调查.md。
    */
   engine?: EraseEngine;
@@ -120,6 +121,12 @@ interface EraseOptions {
 export const fluxTimeoutMs = (canvas = 512, allowCpu = false): number =>
   allowCpu ? 600000 : Math.min(600000, Math.round(180000 * Math.max(1, canvas / 512)));
 
+/**
+ * LaMa 这一路的超时。CPU 单框通常 0.3–2s（ROI 越大越慢），首次请求还要加载
+ * 约 196MB 的 TorchScript 模型（约 1–3s）；给 120s 留足余量。
+ */
+export const lamaTimeoutMs = (): number => 120000;
+
 const DEFAULT_TOLERANCE = 40;
 const DEFAULT_DILATE = 5;
 const DEFAULT_INPAINT_RADIUS = 7;
@@ -130,11 +137,12 @@ export type EraseKind = 'bubble' | 'free';
 /**
  * 擦除引擎（AppConfig.eraseEngine）：
  *  - 'local'  后端 flood fill 洞检测 + OpenCV inpaint，5–30ms/框
- *  - 'flux'   FLUX.2 klein 4B，约 5.5s/框
+ *  - 'flux'   FLUX.2 klein 4B，约 5.5s/框（需要 NVIDIA 显卡）
  *  - 'hybrid' 混合：先跑 dry-run 判据，平底走本地、复杂背景走 FLUX
- *    （路由在 mangaEditor.eraseRegionRoi，本文件只认前两者）
+ *    （路由在 mangaEditor.eraseRegionRoi，本文件只认其余三种具体引擎）
+ *  - 'lama'   big-lama（TorchScript），CPU 可跑，无需显卡
  */
-export type EraseEngine = 'local' | 'flux' | 'hybrid';
+export type EraseEngine = 'local' | 'flux' | 'hybrid' | 'lama';
 
 /**
  * 擦除时量到的原文取色结果。
@@ -227,7 +235,9 @@ export const eraseTextInCanvasViaBackend = async (
   if (options.wholeBox) form.append('full_box', '1');
   if (options.noMask) form.append('no_mask', '1');
   if (options.wantInk) form.append('want_ink', '1');
-  if (options.engine === 'flux') form.append('engine', 'flux');
+  if (options.engine === 'flux' || options.engine === 'lama') {
+    form.append('engine', options.engine);
+  }
   if (options.engine === 'flux' && options.canvas) {
     form.append('flux_canvas', String(options.canvas));
   }
@@ -367,14 +377,16 @@ export const eraseTextInCanvasAuto = async (
       canvas, backendBaseUrl, kind, options,
       options.engine === 'flux'
         ? fluxTimeoutMs(options.canvas, options.allowCpu)
-        : 20000
+        : options.engine === 'lama'
+          ? lamaTimeoutMs()
+          : 20000
     );
     if (res.ok) return res;
-    // 显式选了 FLUX 就不悄悄回落到本地算法：用户点这个选项就是为了看 FLUX 的
-    // 效果，失败时拿本地结果顶替会让人误以为 FLUX 擦得不好。返回 ok=false，
+    // 显式选了 FLUX / LaMa 就不悄悄回落到本地算法：用户点这些选项就是为了看
+    // 模型效果，失败时拿本地结果顶替会让人误以为模型擦得不好。返回 ok=false，
     // 调用方按「这一格没擦」处理。
-    if (options.engine === 'flux') {
-      if (!res.aborted) console.error('FLUX erasure failed (backend returned non-image / error)');
+    if (options.engine === 'flux' || options.engine === 'lama') {
+      if (!res.aborted) console.error(`${options.engine === 'lama' ? 'LaMa' : 'FLUX'} erasure failed (backend returned non-image / error)`);
       return { ok: false, aborted: res.aborted };
     }
     // 本地引擎撞上「中断擦除」闸门：同样不回落（用户明确说了别擦）。

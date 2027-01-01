@@ -33,6 +33,7 @@ from flask_cors import CORS
 
 import comic_text_seg
 import flux_erase
+import lama_erase
 from erase import (erase_bubble_roi, erase_free_roi_floodfill,
                    measure_ink_color, assess_roi_complexity, detect_text_mask)
 from inference_rtdetr import CLASS_NAMES, ComicDetector
@@ -376,6 +377,7 @@ def health():
         'model_loaded': detector is not None,
         'text_seg': comic_text_seg.status(),
         'flux': flux_erase.status(),
+        'lama': lama_erase.status(),
         'endpoints': ['/detect', '/erase', '/fonts', '/fonts/<id>'],
     })
 
@@ -529,12 +531,15 @@ def erase():
       - dry_run: 可选，只要判据不要画面。返回 JSON（verdict / reasons / 原始度量）
         而不是 PNG —— 前端用它决定这一格擦除嵌字还是冻结，见 erase.py
       - engine: local(默认，本地 flood fill + inpaint) | flux(FLUX.2 klein 4B，
-        见 docs/擦除模型选型调查.md）。flux 在本进程内跑，掩码仍由本地那套给出
+        见 docs/擦除模型选型调查.md）| lama(big-lama，CPU 可跑）。flux / lama 都在
+        本进程内跑，掩码仍由本地那套给出
       - allow_cpu: 仅 engine=flux 时生效。没有 CUDA 时后端默认直接 503；带上它
         才允许落到 CPU（实测 236s/框），前端同时会把这一路的超时放到 10 分钟
       - flux_steps / flux_dilate: 仅 engine=flux 时生效，默认 4 / 17
       - flux_canvas: 仅 engine=flux 时生效，默认 512。FLUX 画布边长（256~2048，
         按 16 取整）：越大越清晰、越慢、越吃显存
+      - lama_dilate: 仅 engine=lama 时生效，默认 7。掩码膨胀核直径（约向四周扩
+        3px，盖住抗锯齿边）
 
     返回：image/png 二进制（与原图同尺寸）；失败返回 JSON {success:false,error}
 
@@ -700,6 +705,41 @@ def erase():
                 import traceback
                 traceback.print_exc()
                 return json_error(f'flux engine failed: {type(e).__name__}: {e}', 503)
+        elif engine == 'lama':
+            # big-lama（TorchScript，CPU 可跑，见 lama_erase.py）：掩码与本地擦除 /
+            # FLUX 同源（detect_text_mask），LaMa 只负责把掩码里的文字重画成周围的
+            # 样子；输出再经环带色彩平面校正 + 羽化贴回，避免色差 / 硬边。模型缺失
+            # 时 lama_erase 会在首次请求里自动下载（约 196MB）再加载。
+            try:
+                lama_dilate = int(request.form.get('lama_dilate', 7) or 7)
+            except ValueError:
+                lama_dilate = 7
+            full_box = request.form.get('full_box') in ('1', 'true', 'yes')
+            if full_box and text_mask is not None:
+                m = text_mask
+            else:
+                m = detect_text_mask(img, kind, text_mask=text_mask)
+            if m is None or not m.any():
+                out, stats = img, None
+            else:
+                measured = measure_ink_color(img, ink_mask if ink_mask is not None
+                                             else text_mask)
+                try:
+                    out, elapsed = lama_erase.erase_roi(
+                        img, m.astype(np.uint8) * 255, dilate=lama_dilate)
+                    print(f'[lama] erased ROI {img.shape[1]}x{img.shape[0]} '
+                          f'in {elapsed:.0f}ms')
+                    stats = None
+                    if measured is not None:
+                        total = int(m.sum())
+                        stats = {
+                            'text_color': measured[0],
+                            'text_ratio': round(total / float(m.size), 4) if m.size else 0.0,
+                        }
+                except Exception as e:
+                    import traceback
+                    traceback.print_exc()
+                    return json_error(f'lama engine failed: {type(e).__name__}: {e}', 503)
         elif kind == 'free':
             out, stats = erase_free_roi_floodfill(
                 img.copy(), dilate, inpaint_radius,

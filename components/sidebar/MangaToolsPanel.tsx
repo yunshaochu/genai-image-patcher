@@ -39,6 +39,8 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
     const [eraseAdvOpen, setEraseAdvOpen] = useState(false);
     const showDetection = config.enableBubbleDetection;
     const showEditor = config.enableManualEditor;
+    /** FLUX / 混合才有画布档位与整页擦除；LaMa 没有这些选项。 */
+    const fluxFamily = config.eraseEngine === 'flux' || config.eraseEngine === 'hybrid';
 
     return (
         <>
@@ -273,15 +275,16 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                         </span>
                         <select
                             value={config.eraseEngine}
-                            onChange={(e) => onChange('eraseEngine', e.target.value as 'local' | 'flux' | 'hybrid')}
+                            onChange={(e) => onChange('eraseEngine', e.target.value as 'local' | 'flux' | 'hybrid' | 'lama')}
                             className="p-1 text-[10px] border border-skin-border rounded-lg bg-skin-surface text-skin-text shrink-0 focus:border-skin-primary focus:ring-1 focus:ring-skin-primary/50"
                         >
                             <option value="local">{t(lang, 'eraseEngineLocal')}</option>
                             <option value="hybrid">{t(lang, 'eraseEngineHybrid')}</option>
+                            <option value="lama">{t(lang, 'eraseEngineLama')}</option>
                             <option value="flux">{t(lang, 'eraseEngineFlux')}</option>
                         </select>
                     </div>
-                    {config.eraseEngine !== 'local' && (
+                    {fluxFamily && (
                         <>
                             {/* FLUX 画布档位：画布越大越清晰，也越慢越吃显存（见 FLUX_CANVAS_TIERS） */}
                             <div className="flex items-center justify-between gap-2 mt-1.5">
@@ -300,7 +303,7 @@ const MangaToolsPanelInner: React.FC<MangaToolsPanelProps> = ({
                                 </select>
                             </div>
                             {/* 整页擦除：FLUX 与混合都可用（混合只有归 FLUX 的复杂框走整页） */}
-                            {config.eraseEngine !== 'local' && (
+                            {fluxFamily && (
                                 <>
                                     <div className="flex items-center justify-between gap-2 mt-2">
                                         <span className="text-[10px] text-skin-text flex items-center gap-1 min-w-0">
